@@ -143,7 +143,7 @@ resolves program labels, allocates data symbols from `--data-base`, and injects
 ## Current ANSI C Gaps
 
 The toolchain now has the requested layers, but it is not a certified complete
-ANSI C compiler. Missing areas include full C integer promotions, `float`, general unions/aggregate layout and copying, full enum scoping, variadic macros/stringification/token pasting, a production-ready stack ABI, full C pointer semantics, full separate-compilation C ABI, a higher-level SSA IR, and most of the hosted ANSI C library.
+ANSI C compiler. Missing areas include full C integer promotions, complete floating-point semantics, general unions/aggregate layout and copying, full enum scoping, variadic macros/stringification/token pasting, a production-ready stack ABI, full C pointer semantics, full separate-compilation C ABI, a higher-level SSA IR, and most of the hosted ANSI C library.
 
 ## Experimental dynamic stack ABI
 
@@ -260,7 +260,7 @@ strcmp, strcpy, strncpy, strcat, strchr, memcpy, memmove, memset and memcmp.
 Sizes are measured in 16-bit addressable C bytes. Memory bounds remain the
 caller's responsibility. limits.h now reflects CHAR_BIT=16; stdint.h provides
 32-bit integer aliases. No hosted file I/O, heap allocator, interrupts,
-native C float syntax or complete System 21 board initialization is supplied.
+native hardware floating-point instructions or complete System 21 board initialization is supplied.
 
 ## Experimental Namco System 21 C67 master profile
 
@@ -330,8 +330,7 @@ The explicit sf32_t type stores IEEE binary32 bit patterns in an unsigned
 round-to-nearest ties-to-even, canonical quiet NaNs, infinities, signed
 zeros and gradual underflow. Conversion to integer truncates toward zero,
 saturates on overflow and maps NaN to zero (a defined library policy).
-No native C float declarations, floating literals, automatic conversions,
-exception flags, alternate rounding modes, or full IEEE conformance claim.
+Native float syntax is described below. Exception flags, alternate rounding modes and full IEEE conformance are not supported.
 The arithmetic tests execute generated wordcode in the focused interpreter.
 
 The driver enables a 512-word stack with --with-softfloat by default.
@@ -382,3 +381,41 @@ role macros. Port protocols and slave scheduling remain experimental.
 The current c25mame.py smoke script targets the master only.
 
 Reference: https://github.com/mamedev/mame/blob/master/src/devices/cpu/tms320c2x/tms320c2x.cpp
+
+## Experimental native C float syntax
+
+```c
+volatile float result;
+
+float multiply(float a, float b) {
+    return a * b;
+}
+
+int main(void) {
+    float a = 1.5f;
+    result = multiply(a, 2);
+    return 0;
+}
+```
+
+```sh
+python c25tool.py main.c --stack-frames --no-libc -O --gc-functions -o program.bin --data-image data.bin
+python c25system21.py main.c --program-base 0x8000 --data-base 0x9000 -o build/c67
+```
+
+Native float declarations and decimal literals use two-word binary32 storage.
+The compiler automatically incorporates its software runtime when needed and
+defaults to a 512-word software stack unless explicitly configured. Arithmetic,
+comparisons, integer conversions, scalar parameters/returns and arrays use
+the existing private stack ABI. Floating-point truth tests ignore the sign bit
+of zero; comparisons with NaN follow unordered comparison semantics.
+Closed-world function pruning also tracks compiler-generated runtime calls.
+
+This is a C subset: decimal literals with or without f suffix are treated
+as binary32, not C double. Double and long double, hexadecimal float
+literals, float struct/union members, full constant expressions in global
+initializers, IEEE exception flags and other rounding modes are not supplied.
+Literal conversion uses Python binary64 then binary32 (rare double rounding
+is possible). Out-of-range float-to-integer casts follow the library policy
+rather than guaranteeing ANSI C behavior. No actual DSP/MAME execution is
+implied by passing the focused wordcode tests.
