@@ -143,7 +143,7 @@ resolves program labels, allocates data symbols from `--data-base`, and injects
 ## Current ANSI C Gaps
 
 The toolchain now has the requested layers, but it is not a certified complete
-ANSI C compiler. Missing areas include full C integer promotions, `float`, unions, wide struct fields, full enum scoping, variadic macros/stringification/token pasting, a production-ready stack ABI, full C pointer semantics, relocatable object records, and most of the hosted ANSI C library.
+ANSI C compiler. Missing areas include full C integer promotions, `float`, unions, wide struct fields, full enum scoping, variadic macros/stringification/token pasting, a production-ready stack ABI, full C pointer semantics, full separate-compilation C ABI, a higher-level SSA IR, and most of the hosted ANSI C library.
 
 ## Experimental dynamic stack ABI
 
@@ -204,3 +204,60 @@ python c25tool.py main.c libc/c25fixed.c --stack-frames --no-libc --data-base 0x
 ```
 
 Include <c25fixed.h>. Q1.15 uses signed 16-bit words; Q2.30 uses signed 32-bit longs. Functions include saturating Q15 add/subtract/multiply/divide, Q15/Q30 conversion and saturating Q30 add/subtract. Q15 multiplication truncates via arithmetic right shift; division truncates toward zero and saturates on zero denominator (0/0 yields zero). Q30 multiplication/division are not included yet.
+
+## Machine IR and optimization
+
+```sh
+python c25cc.py main.c --stack-frames --emit ir -O -o main.ir.json
+python c25tool.py main.c --stack-frames -O -o program.bin
+```
+
+The machine IR contains structured instructions, labels, sections, basic blocks
+and intra-procedural control-flow successors. It is a low-level IR, not SSA
+or a target-independent frontend IR. The opt-in optimizer removes redundant
+non-modifying ARP selections and unconditional jumps to the next label;
+modules containing RPT or RPTK are left unchanged. Inline assembly may rely
+on instruction layout or cycle timing; do not enable optimization for such
+code unless reviewed.
+
+The assembler also accepts SPM, FORT, CMPR, MPYK, BIT, explicit IN/OUT memory
+operands, MAC/MACD and BLKP/BLKD. The one-operand legacy IN/OUT form addresses
+data offset zero in the current page (not ACC). Use explicit memory operands.
+These encodings are checked against the C2x opcode implementation in MAME;
+hardware side effects and timing have not been validated.
+
+## Binary relocatable objects (v2)
+
+```sh
+python c25cc.py main.c --emit obj --obj-v2 -o main.obj
+python c25ld.py main.obj helper.asm --program-base 0x800 --data-base 0x1000 -o program.bin --data-image data.bin --map program.map
+```
+
+V2 JSON objects carry preassembled 16-bit text/data words, symbol offsets,
+local/global bindings and ABS16/DP7 relocation records. The linker assigns
+bases and patches machine words without reassembling v2 inputs. It reports
+duplicate globals, unresolved symbols and image/address overflows. For
+assembly, .local names are private and .global names exported; generated
+labels with known private prefixes are local by default. Other definitions
+are exported. Use `.word D:symbol` or `.word P:symbol` for symbolic data
+initializers. V1 objects remain the default; v2 is opt-in with --obj-v2.
+c25ld accepts both versions and ASM; --relocatable selects v2 linking even
+without a v2 input. c25tool can emit v2 but use c25ld to link existing v2
+objects. Program and data images start at their declared bases without
+leading padding. The private stack ABI still requires a single combined C
+translation unit: binary relocation does not create a cross-module C ABI.
+
+## Freestanding runtime
+
+```sh
+python c25tool.py main.c --stack-frames --startup --with-string -O --data-base 0x1000 --program-base 0x800 -o program.bin --data-image data.bin --map program.map
+```
+
+The optional startup initializes DSP mode flags, calls main and loops on
+return. The external loader must initialize data RAM before entry; neither
+address is a verified System 21 location. Include <string.h> to use strlen,
+strcmp, strcpy, strncpy, strcat, strchr, memcpy, memmove, memset and memcmp.
+Sizes are measured in 16-bit addressable C bytes. Memory bounds remain the
+caller's responsibility. limits.h now reflects CHAR_BIT=16; stdint.h provides
+32-bit integer aliases. No hosted file I/O, heap allocator, interrupts,
+IEEE-754 software float or System 21 board initialization is supplied.
