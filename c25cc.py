@@ -2924,13 +2924,25 @@ class C25Assembler:
         self.data_labels: dict[str, int] = {}
         self.auto_data_words: list[str] = []
 
+    def data_image(self):
+        """Words for contiguous data RAM beginning at data_base, after assemble()."""
+        return [self.data_words[name] for name in sorted(self.data_labels, key=self.data_labels.get)]
+
     def assemble(self) -> tuple[list[int], dict[str, int]]:
+        if not 0 <= self.data_base <= 65535:
+            raise CompileError("data base outside 16-bit address space")
         self.parse()
+        if self.data_base + len(self.data_words) > 65536:
+            raise CompileError("data image exceeds 16-bit address space")
         pc = 0
         for label, parts in self.text:
             if label:
+                if label in self.labels:
+                    raise CompileError(f"duplicate program label {label}")
                 self.labels[label] = pc
             pc += self.width(parts)
+            if pc > 65536:
+                raise CompileError("program exceeds 16-bit address space")
         words: list[int] = []
         for _, parts in self.text:
             encoded = self.encode(parts)
@@ -3227,6 +3239,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--endian", choices=("big", "little"), default="big", help="16-bit word byte order for --emit bin")
     ap.add_argument("--data-base", type=lambda s: int(s, 0), default=0, help="first data-memory address for variables")
     ap.add_argument("--map", type=Path, help="write symbol map for binary output")
+    ap.add_argument("--data-image", type=Path, help="write initialized data-memory words separately")
     ap.add_argument("--stack-frames", action="store_true", help="experimental AR2-relative software stack ABI")
     args = ap.parse_args(argv)
     try:
@@ -3239,6 +3252,8 @@ def main(argv: list[str]) -> int:
             emit = "obj"
         else:
             emit = "asm"
+        if args.data_image and emit != "bin":
+            raise CompileError("--data-image requires binary output")
         if emit == "obj":
             obj = json.dumps(object_from_asm(args.input.stem, asm), indent=2)
             if args.output:
@@ -3250,6 +3265,8 @@ def main(argv: list[str]) -> int:
             assembler = C25Assembler(asm, args.data_base)
             words, symbols = assembler.assemble()
             output = words_to_bytes(words, args.endian)
+            if args.data_image:
+                args.data_image.write_bytes(words_to_bytes(assembler.data_image(), args.endian))
             if args.map:
                 map_lines = [
                     *(f"P:{name} 0x{addr:04X}" for name, addr in sorted(assembler.labels.items())),
