@@ -1230,8 +1230,11 @@ class Parser:
 
 
 class CodeGen:
-    def __init__(self, stack_frames: bool = False):
+    def __init__(self, stack_frames: bool = False, stack_words: int = 256):
+        if not 256 <= stack_words <= 32767:
+            raise CompileError('software stack must contain 256..32767 words')
         self.stack_frames = stack_frames
+        self.stack_words = stack_words
         self.lines: list[str] = []
         self.label_id = 0
         self.temp_id = 0
@@ -1421,7 +1424,7 @@ class CodeGen:
                 needed = len(layouts[callee]) + 2
                 result.extend([f"    SAR AR1, {scratch}", f"    ZALS {scratch}",
                                "    SUBS __abi_stack_base", "    BLZ __abi_stack_overflow",
-                               f"    SBLK {256 - needed}", "    BGZ __abi_stack_overflow",
+                               f"    SBLK {self.stack_words - needed}", "    BGZ __abi_stack_overflow",
                                f"    SAR AR2, {scratch}", f"    LACL {scratch}",
                                "    MAR *,AR1", "    SACL *+"])
                 for slot in args:
@@ -1507,7 +1510,7 @@ class CodeGen:
             self.emit("    SSXM")
         if self.stack_frames:
             self.emit("; __abi_enter")
-            self.data_symbols.update(f"__abi_stack_{i}" for i in range(256))
+            self.data_symbols.update(f"__abi_stack_{i}" for i in range(self.stack_words))
         elif fn.name == "main":
             self.emit("    LALK __abi_stack_0")
             self.data_symbols.add("__abi_sp_init")
@@ -2842,8 +2845,8 @@ class CodeGen:
         self.emit(f"{done}:")
 
 
-def compile_source(source: str, stack_frames: bool = False, optimize: bool = False) -> str:
-    asm = CodeGen(stack_frames=stack_frames).compile(Parser(tokenize(source)).parse())
+def compile_source(source: str, stack_frames: bool = False, optimize: bool = False, stack_words: int = 256) -> str:
+    asm = CodeGen(stack_frames=stack_frames, stack_words=stack_words).compile(Parser(tokenize(source)).parse())
     if optimize:
         from c25ir import MachineIR
         asm = MachineIR.parse(asm).optimize().assembly()
@@ -3338,11 +3341,12 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--map", type=Path, help="write symbol map for binary output")
     ap.add_argument("--data-image", type=Path, help="write initialized data-memory words separately")
     ap.add_argument("--stack-frames", action="store_true", help="experimental AR2-relative software stack ABI")
+    ap.add_argument("--stack-words", type=int, default=256, help="software stack capacity in target words")
     ap.add_argument("-O", "-O1", dest="optimize", action="store_true", help="conservative machine IR optimization")
     ap.add_argument("--obj-v2", action="store_true", help="emit binary relocatable JSON object")
     args = ap.parse_args(argv)
     try:
-        asm = compile_source(args.input.read_text(encoding="utf-8"), stack_frames=args.stack_frames, optimize=args.optimize)
+        asm = compile_source(args.input.read_text(encoding="utf-8"), stack_frames=args.stack_frames, optimize=args.optimize, stack_words=args.stack_words)
         if args.emit:
             emit = args.emit
         elif args.output and args.output.suffix.lower() == ".bin":
