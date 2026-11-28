@@ -1116,7 +1116,13 @@ class CodeGen:
                 continue
             caller, callee, params, args = self.frame_calls[int(match.group(1))]
             frame = self.frames[caller]
-            for slot in frame:
+            # Save the previous frame pointer and establish a caller-save frame.
+            self.data_symbols.update({"__abi_fp_save", "__abi_sp_save"})
+            result.extend(["    SAR AR2, __abi_fp_save", "    LACL __abi_fp_save",
+                           "    MAR *,AR1", "    SACL *+",
+                           "    SAR AR1, __abi_sp_save", "    LAR AR2, __abi_sp_save"])
+            for offset, slot in enumerate(frame):
+                result.append(f"    ; frame word {offset}: {slot}")
                 result.extend([f"    LACL {slot}", "    MAR *,AR1", "    SACL *+"])
             for slot in args:
                 result.extend([f"    LACL {slot}", "    MAR *,AR1", "    SACL *+"])
@@ -1124,7 +1130,9 @@ class CodeGen:
             result.extend([f"    CALL {callee}", "    SACL __abi_result"])
             for slot in reversed(frame):
                 result.extend(["    MAR *,AR1", "    MAR *-", "    LAC *", f"    SACL {slot}"])
-            result.append("    LACL __abi_result")
+            result.extend(["    MAR *,AR1", "    MAR *-", "    LAC *",
+                           "    SACL __abi_fp_save", "    LAR AR2, __abi_fp_save",
+                           "    LACL __abi_result"])
         self.lines = result
 
     def word(self, value: int) -> int:
@@ -1148,6 +1156,7 @@ class CodeGen:
             self.data_symbols.add("__abi_sp_init")
             self.emit("    SACL __abi_sp_init")
             self.emit("    LAR AR1, __abi_sp_init")
+            self.emit("    LAR AR2, __abi_sp_init")
             self.data_symbols.update(f"__abi_stack_{i}" for i in range(256))
         if fn.params:
             if "main" in self.defined_functions and fn.name != "main":
