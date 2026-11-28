@@ -11,8 +11,8 @@ def signed(value, bits):
     return value - (1 << bits) if value & (1 << (bits - 1)) else value
 
 
-def execute(source, limit=100000):
-    assembler = C25Assembler(compile_source(source, stack_frames=True),
+def execute(source, limit=100000, optimize=False):
+    assembler = C25Assembler(compile_source(source, stack_frames=True, optimize=optimize),
                              data_base=0x1000)
     words, _ = assembler.assemble()
     memory = {assembler.data_labels[k]: v for k, v in assembler.data_words.items()}
@@ -489,6 +489,22 @@ class ABIExecutionTests(unittest.TestCase):
             }
         """)
         self.assertEqual(result, 42)
+
+    def test_optimized_execution_matches_unoptimized(self):
+        source = """
+            int add(int a, int b) { return a+b; }
+            int main() {
+                int x = 0;
+                int i = 0;
+                while (i < 5) {
+                    if (i != 3) x += add(i, 1);
+                    i += 1;
+                }
+                return x;
+            }
+        """
+        self.assertEqual(execute(source), execute(source, optimize=True))
+        self.assertEqual(execute(source, optimize=True)[0], 11)
 
     def test_opcode_reference(self):
         asm = """.text
