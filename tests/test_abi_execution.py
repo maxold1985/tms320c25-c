@@ -427,6 +427,25 @@ class ABIExecutionTests(unittest.TestCase):
         """)
         self.assertEqual(result, 20)
 
+    def test_strings_and_array_initializers(self):
+        result, _ = execute("""
+            char global[] = "AB";
+            int sum(int *p) { return p[0] + p[1]; }
+            int main() {
+                char s[5] = "CD";
+                char *p = "E" "F";
+                int n[] = {3, 4};
+                long a[2] = {123456L, -5L};
+                if (global[1] != 'B' || global[2] != 0) return 1;
+                if (s[1] != 'D' || s[4] != 0) return 2;
+                if (p[1] != 'F' || p[2] != 0) return 3;
+                if (sum(n) != 7) return 4;
+                if (a[0] != 123456L || a[1] != -5L) return 5;
+                return 42;
+            }
+        """)
+        self.assertEqual(result, 42)
+
     def test_opcode_reference(self):
         asm = """.text
 main:
