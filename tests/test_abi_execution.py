@@ -96,6 +96,8 @@ def execute(source, limit=100000):
             t = signed(read(operand(lo)), 16)
         elif hi == 0x38:
             product = t * signed(read(operand(lo)), 16)
+        elif hi == 0xCF:
+            product = (t & 65535) * read(operand(lo))
         elif word == 0xCE14:
             acc = product
         elif word == 0xCE18:
@@ -335,6 +337,22 @@ class ABIExecutionTests(unittest.TestCase):
             int main() {
                 if (sum(100000L, -200000L, 3) != -99997L) return 1;
                 if (down(10UL) != 0x8000000aUL) return 2;
+                return 42;
+            }
+        """)
+        self.assertEqual(result, 42)
+
+    def test_long_multiply_cross_products(self):
+        result, _ = execute("""
+            long g = -100000L;
+            int main() {
+                long a = g;
+                long b = 300L;
+                if (a * b != -30000000L) return 1;
+                unsigned long x = 0xffffUL;
+                if (x * x != 0xfffe0001UL) return 2;
+                x = 0x10001UL;
+                if (x * x != 0x20001UL) return 3;
                 return 42;
             }
         """)
