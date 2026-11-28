@@ -18,7 +18,7 @@ from pathlib import Path
 
 
 KEYWORDS = { "int", "return", "if", "else", "while", "for", "do", "break", "continue", "struct", "typedef", "volatile", "const", "void",
-            "uint16_t","int16_t", "sizeof",}
+            "uint16_t","int16_t", "sizeof", "char", "short", "signed",}
 C25_REGS = {f"AR{i}": i for i in range(8)}
 C25_PORTS = {f"PA{digit}": value for value, digit in enumerate("0123456789ABCDEF")}
 C25_MMR = {
@@ -54,6 +54,7 @@ TOKEN_RE = re.compile(
     r"""
     (?P<space>\s+)
   | (?P<comment>//[^\n]*|/\*.*?\*/)
+  | (?P<charlit>'(?:\\.|[^'\\\n])*')
   | (?P<string>"(?:\\.|[^"\\])*")
   | (?P<number>0[xX][0-9a-fA-F]+|\d+)
   | (?P<ident>[A-Za-z_][A-Za-z0-9_]*)
@@ -85,6 +86,8 @@ def tokenize(source: str) -> list[Token]:
         value = match.group()
         if kind in {"space", "comment"}:
             pass
+        elif kind == "charlit":
+            tokens.append(Token("number", str(decode_char(value)), line, col))
         elif kind == "string":
             tokens.append(Token("string", decode_c_string(value), line, col))
         elif kind == "number":
@@ -103,6 +106,26 @@ def tokenize(source: str) -> list[Token]:
             col += len(value)
     tokens.append(Token("eof", "", line, col))
     return tokens
+
+
+def decode_char(value: str) -> int:
+    body = value[1:-1]
+    escapes = {"\\a": 7, "\\b": 8, "\\f": 12, "\\n": 10, "\\r": 13,
+               "\\t": 9, "\\v": 11, "\\\\": 92, "\\'": 39,
+               '\\"': 34, "\\?": 63}
+    if body in escapes:
+        code = escapes[body]
+    elif re.fullmatch(r"\\[0-7]{1,3}", body):
+        code = int(body[1:], 8)
+    elif re.fullmatch(r"\\x[0-9a-fA-F]+", body):
+        code = int(body[2:], 16)
+    elif len(body) == 1 and body != "\\":
+        code = ord(body)
+    else:
+        raise CompileError(f"unsupported character constant {value}")
+    if code > 0xFFFF:
+        raise CompileError(f"character constant exceeds target word: {value}")
+    return code
 
 
 def decode_c_string(value: str) -> str:
@@ -433,7 +456,7 @@ class Parser:
         if ctype.pointer:
             return 1
 
-        if ctype.base in ("int", "uint16_t", "int16_t"):
+        if ctype.base in ("int", "uint16_t", "int16_t", "char", "short"):
             return 1
 
         struct_name = ctype.base.removeprefix("struct ")
@@ -644,6 +667,9 @@ class Parser:
                 "const",
                 "volatile",
                 "int",
+                "char",
+                "short",
+                "signed",
                 "uint16_t",
                 "int16_t",
                 "void",
@@ -653,6 +679,9 @@ class Parser:
                 "const",
                 "volatile",
                 "int",
+                "char",
+                "short",
+                "signed",
                 "uint16_t",
                 "int16_t",
                 "void",
@@ -675,7 +704,24 @@ class Parser:
                 continue
         #self.i += 1    
         tok = self.current()
-        if tok.kind == "int":
+        if tok.kind == "signed":
+            self.i += 1
+            if self.match("char"):
+                base = "char"
+            elif self.match("short"):
+                self.match("int")
+                base = "short"
+            else:
+                self.match("int")
+                base = "int"
+        elif tok.kind == "char":
+            self.i += 1
+            base = "char"
+        elif tok.kind == "short":
+            self.i += 1
+            self.match("int")
+            base = "short"
+        elif tok.kind == "int":
             self.i += 1
             base = "int"
         elif tok.kind == "uint16_t":
@@ -727,8 +773,8 @@ class Parser:
         if self.match(")"):
             return params
 
-        if self.match("void"):
-            self.expect(")")
+        if self.current().kind == "void" and self.tokens[self.i + 1].kind == ")":
+            self.i += 2
             return params
 
         while True:
