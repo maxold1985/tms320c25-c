@@ -1116,7 +1116,7 @@ class CodeGen:
     def expand_dynamic_frames(self):
         """Experimental single-module ABI: AR1=SP, AR2=FP, AR3=address scratch."""
         scratch = "__abi_frame_addr"
-        self.data_symbols.add(scratch)
+        self.data_symbols.update({scratch, "__abi_stack_base", "__abi_return_value"})
         layouts = {}
         for name, frame in self.frames.items():
             params = [f"{name}_{p}" for p in self.function_params[name]]
@@ -1124,14 +1124,14 @@ class CodeGen:
                           key=lambda n: tuple((0, int(p)) if p.isdigit() else (1, p)
                                               for p in re.split(r"(\d+)", n)))
             slots = params + rest
-            if len(slots) + 1 > 256:
+            if len(slots) + (0 if name == "main" else 2) > 256:
                 raise CompileError(f"frame for {name} exceeds software stack")
             layouts[name] = {slot: i for i, slot in enumerate(slots)}
             self.data_symbols.difference_update(slots)
 
         def address(offset):
             return [f"    SAR AR2, {scratch}", f"    LAR AR3, {scratch}",
-                    "    MAR *,AR3"] + ["    MAR *+"] * offset
+                    "    MAR *,AR3"] + ([f"    ADRK {offset}"] if offset else [])
 
         def rewrite(line, layout):
             parts = re.split(r"[\s,]+", line.strip())
@@ -1164,17 +1164,25 @@ class CodeGen:
                     if nargs:
                         raise CompileError("stack ABI requires main(void)")
                     result.extend(["    LALK __abi_stack_0", f"    SACL {scratch}",
-                                   f"    LAR AR1, {scratch}", f"    LAR AR2, {scratch}"])
+                                   "    SACL __abi_stack_base",
+                                   f"    LAR AR1, {scratch}", f"    LAR AR2, {scratch}",
+                                   "    SSXM", "    ROVM"])
                 else:
                     result.extend([f"    SAR AR1, {scratch}", f"    LAR AR3, {scratch}",
                                    "    MAR *,AR3"] + ["    MAR *-"] * nargs +
                                   [f"    SAR AR3, {scratch}", f"    LAR AR2, {scratch}"])
-                result.extend(["    MAR *,AR1"] + ["    MAR *+"] * (len(layout) - nargs))
+                result.extend(["    MAR *,AR1"] + ([f"    ADRK {len(layout) - nargs}"] if len(layout) != nargs and len(layout) - nargs < 256 else ["    MAR *+"] * (len(layout) - nargs)))
+                if current != "main":
+                    result.extend(["    POP", "    MAR *,AR1", "    SACL *+"])
                 continue
             match = re.fullmatch(r"; __abi_call_(\d+)", line)
             if match:
                 caller, callee, params, args = self.frame_calls[int(match.group(1))]
-                result.extend([f"    SAR AR2, {scratch}", f"    LACL {scratch}",
+                needed = len(layouts[callee]) + 2
+                result.extend([f"    SAR AR1, {scratch}", f"    ZALS {scratch}",
+                               "    SUBS __abi_stack_base", "    BLZ __abi_stack_overflow",
+                               f"    SBLK {256 - needed}", "    BGZ __abi_stack_overflow",
+                               f"    SAR AR2, {scratch}", f"    LACL {scratch}",
                                "    MAR *,AR1", "    SACL *+"])
                 for slot in args:
                     result.extend(rewrite(f"    LACL {slot}", layouts[caller]))
@@ -1182,13 +1190,18 @@ class CodeGen:
                 result.append(f"    CALL {callee}")
                 continue
             if line.strip() == "RET" and current:
-                # Restore SP and FP without touching the return accumulator.
+                if current != "main":
+                    result.append("    SACL __abi_return_value")
+                    result.extend(address(len(layout)))
+                    result.extend(["    LAC *", "    PUSH"])
                 result.extend([f"    SAR AR2, {scratch}", f"    LAR AR1, {scratch}"])
                 if current != "main":
-                    result.extend(["    MAR *,AR1", "    MAR *-", "    LAR AR2, *"])
+                    result.extend(["    MAR *,AR1", "    MAR *-", "    LAR AR2, *",
+                                   "    LACL __abi_return_value"])
                 result.append("    RET")
                 continue
             result.extend(rewrite(line, layout))
+        result.extend(["__abi_stack_overflow:", "    DINT", "    B __abi_stack_overflow"])
         self.lines = result
 
     def expand_frame_calls(self):
@@ -1932,7 +1945,7 @@ class CodeGen:
             two = self.temp()
             self.emit("    LACK 2")
             self.emit(f"    SACL {two}")
-            self.emit(f"    LACL {value}")
+            self.emit(f"    LT {value}")
             self.emit(f"    MPY {two}")
             self.emit("    PAC")
             self.emit(f"    SACL {value}")
@@ -1978,7 +1991,7 @@ class CodeGen:
             self.emit(f"    LACL {left}")
             self.emit(("    ADD " if expr.op == "+" else "    SUB ") + right)
         elif expr.op == "*":
-            self.emit(f"    LACL {left}")
+            self.emit(f"    LT {left}")
             self.emit(f"    MPY {right}")
             self.emit("    PAC")
         elif expr.op in {"/", "%"}:
@@ -2090,7 +2103,7 @@ SINGLE_WORD_OPS = {
     "EINT": 0xCE00,
     "IDLE": 0xCE1F,
     "NEG": 0xCE23,
-    "NOP": 0xAA00,
+    "NOP": 0x5500,
     "PAC": 0xCE14,
     "POP": 0xCE1D,
     "PUSH": 0xCE1C,
@@ -2116,15 +2129,17 @@ SINGLE_WORD_OPS = {
     "STC": 0xCE33,
     "STXM": 0xCE21,
     "SXF": 0xCE0D,
-    "TRAP": 0xCE0F,
-    "ZAC": 0xE500,
+    "TRAP": 0xCE1E,
+    "ZAC": 0xCA00,
 }
 
 IMM8_OPS = {
     "ADDK": 0xCC00,
     "LACK": 0xCA00,
     "LDPK": 0xC800,
-    "RPTK": 0xCE00,
+    "RPTK": 0xCB00,
+    "ADRK": 0x7E00,
+    "SBRK": 0x7F00,
     "SUBK": 0xCD00,
 }
 
@@ -2211,7 +2226,10 @@ class C25Assembler:
             pc += self.width(parts)
         words: list[int] = []
         for _, parts in self.text:
-            words.extend(self.encode(parts))
+            encoded = self.encode(parts)
+            if len(encoded) != self.width(parts):
+                raise CompileError(f"instruction size mismatch: {parts}")
+            words.extend(encoded)
         symbols = dict(self.data_labels)
         symbols.update(self.labels)
         return words, symbols
@@ -2311,7 +2329,14 @@ class C25Assembler:
         if op in SINGLE_WORD_OPS:
             return [SINGLE_WORD_OPS[op]]
         if op in IMM8_OPS:
-            return [IMM8_OPS[op] | (self.imm(parts[1]) & 0xFF)]
+            value = self.imm(parts[1])
+            if op == "LDPK":
+                if not 0 <= value <= 511:
+                    raise CompileError("LDPK page out of range")
+                return [0xC800 | value]
+            if op in {"ADRK", "SBRK"} and not 0 <= value <= 255:
+                raise CompileError(f"{op} immediate out of range")
+            return [IMM8_OPS[op] | (value & 0xFF)]
         if op in LONG_IMM_OPS:
             if op == "LRLK":
                 if len(parts) < 3:
@@ -2320,7 +2345,9 @@ class C25Assembler:
             shift = self.imm(parts[2]) & 0xF if len(parts) >= 3 else 0
             return [LONG_IMM_OPS[op] | (shift << 8), self.value(parts[1]) & 0xFFFF]
         if op == "IN":
-            return [0xC000 | (self.port(parts[1]) << 8)]
+            if len(parts) == 2:
+                return [0x8000 | (self.port(parts[1]) << 8)]
+            raise CompileError("IN syntax: IN port")
         if op == "OUT":
             port = self.port(parts[1] if len(parts) == 2 else parts[2])
             if len(parts) == 2:
@@ -2344,7 +2371,7 @@ class C25Assembler:
         if op == "LARK":
             if len(parts) != 3:
                 raise CompileError("LARK syntax: LARK ARn, value")
-            return [0xE000 | (self.ar(parts[1]) << 8) | (self.imm(parts[2]) & 0xFF)]
+            return [0xC000 | (self.ar(parts[1]) << 8) | (self.imm(parts[2]) & 0xFF)]
         if op == "LAR":
             if len(parts) >= 4:
                 scratch = parts[3]
@@ -2380,7 +2407,7 @@ class C25Assembler:
         if op in BRANCH_OPS:
             return [BRANCH_OPS[op], self.program_addr(parts[1])]
         if op == "CALL":
-            return [0xFD80, self.program_addr(parts[1])]
+            return [0xFE80, self.program_addr(parts[1])]
         raise CompileError(f"binary backend does not support instruction {op}")
 
     def indirect_mode(self, mode: str, next_ar: int | None = None) -> int:
@@ -2410,6 +2437,8 @@ class C25Assembler:
             return [base | self.indirect_mode(sym.upper(), next_ar_num)]
         addr = self.value(sym)
         words: list[int] = []
+        if not 0 <= addr <= 0xFFFF:
+            raise CompileError(f"data address out of range: {sym}")
         page = addr >> 7
         words.append(0xC800 | page)
         words.append(base | (addr & 0x7F))
