@@ -18,7 +18,7 @@ from pathlib import Path
 
 
 KEYWORDS = { "int", "return", "if", "else", "while", "for", "do", "break", "continue", "struct", "typedef", "volatile", "const", "void",
-            "uint16_t","int16_t", "sizeof", "char", "short", "signed", "unsigned", "long",}
+            "uint16_t","int16_t", "sizeof", "char", "short", "signed", "unsigned", "long", "enum",}
 C25_REGS = {f"AR{i}": i for i in range(8)}
 C25_PORTS = {f"PA{digit}": value for value, digit in enumerate("0123456789ABCDEF")}
 C25_MMR = {
@@ -361,6 +361,8 @@ class Parser:
         self.i = 0
         self.typedefs: dict[str, CType] = {}
         self.structs: dict[str, StructDef] = {}
+        self.enum_tags = set()
+        self.enumerators = {}
 
     def current(self) -> Token:
         if self.i >= len(self.tokens):
@@ -495,6 +497,9 @@ class Parser:
                 self.typedefs[name] = ctype
                 continue
             
+            if self.current().kind == "enum" and (self.tokens[self.i + 1].kind == "{" or self.tokens[self.i + 2].kind == "{"):
+                self.enum_definition()
+                continue
             if self.current().kind == "struct" and self.tokens[self.i + 2].kind == "{":
                 struct_def = self.struct_definition()
                 self.structs[struct_def.name] = struct_def
@@ -574,9 +579,35 @@ class Parser:
     
    
     
+    def enum_definition(self):
+        self.expect("enum")
+        if self.current().kind == "ident":
+            tag = self.expect("ident").value
+            if tag in self.enum_tags:
+                raise CompileError(f"duplicate enum tag {tag}")
+            self.enum_tags.add(tag)
+        self.expect("{")
+        value = 0
+        while not self.match("}"):
+            name = self.expect("ident").value
+            if name in self.enumerators:
+                raise CompileError(f"duplicate enumerator {name}")
+            if self.match("="):
+                value = self.eval_const(self.expr())
+            if not -32768 <= value <= 32767:
+                raise CompileError("enumerator outside signed 16-bit range")
+            self.enumerators[name] = value
+            value += 1
+            if self.match("}"):
+                break
+            self.expect(",")
+        self.expect(";")
+
     def typedef_definition_after_keyword(self):
         # typedef struct { ... } Nome;
-        if self.match("struct") and self.match("{"):
+        if self.current().kind == "struct" and self.tokens[self.i + 1].kind == "{":
+            self.expect("struct")
+            self.expect("{")
             fields = self.parse_struct_fields_until_close_brace()
 
             alias = self.expect("ident").value
@@ -630,16 +661,16 @@ class Parser:
             #   struct Vec3 v;      // struct dentro de struct ainda não
             #   struct Node **pp;   // ponteiro duplo ainda não
             if field_type.is_struct() and field_type.pointer == 0:
-                cur = self.current()
-                raise CompileError(
-                    f"{cur.line}:{cur.col}: nested struct fields are not supported; use struct pointer"
-                )
+                if field_type.base.removeprefix("struct ") not in self.structs:
+                    raise CompileError("nested struct must be defined before use")
+                if array_size and array_size > 1:
+                    raise CompileError("arrays of nested structs are not supported")
 
             if field_type.pointer > 1:
                 cur = self.current()
                 raise CompileError(f"{cur.line}:{cur.col}: pointer-to-pointer fields are not supported")
 
-            fields.append(StructField(field_name, field_type, array_size))
+            fields.append(StructField(field_name, field_type, array_size or 1))
 
         self.expect(";")
         if name is None:
@@ -687,6 +718,7 @@ class Parser:
                 "signed",
                 "unsigned",
                 "long",
+                "enum",
                 "uint16_t",
                 "int16_t",
                 "void",
@@ -701,6 +733,7 @@ class Parser:
                 "signed",
                 "unsigned",
                 "long",
+                "enum",
                 "uint16_t",
                 "int16_t",
                 "void",
@@ -772,6 +805,12 @@ class Parser:
             self.i += 1
             base = "void"
      
+        elif tok.kind == "enum":
+            self.i += 1
+            tag = self.expect("ident").value
+            if tag not in self.enum_tags:
+                raise CompileError(f"unknown enum {tag}")
+            base = "int"
         elif tok.kind == "struct":
             self.i += 1
             name = self.expect("ident").value
@@ -1077,6 +1116,8 @@ class Parser:
                         self.expect(",")
                 return Call(tok.value, args)
 
+            if tok.value in self.enumerators:
+                return Num(self.enumerators[tok.value])
             node: Expr = Var(tok.value)
 
             while True:
