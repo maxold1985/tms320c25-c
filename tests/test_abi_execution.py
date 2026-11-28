@@ -72,6 +72,8 @@ def execute(source, limit=100000):
             memory[operand(lo)] = ar[hi & 7]
         elif hi in range(0x60, 0x68):
             memory[operand(lo)] = (acc << (hi & 7)) & 65535
+        elif hi in range(0x68, 0x70):
+            memory[operand(lo)] = ((acc << (hi & 7)) >> 16) & 65535
         elif hi in range(0x20, 0x30):
             acc = extension(read(operand(lo))) << (hi & 15)
         elif hi in range(0x00, 0x10):
@@ -86,6 +88,10 @@ def execute(source, limit=100000):
             acc += read(operand(lo))
         elif hi == 0x4C:
             acc = (acc & ~65535) | ((acc ^ read(operand(lo))) & 65535)
+        elif hi == 0x4D:
+            acc |= read(operand(lo))
+        elif hi == 0x4E:
+            acc &= read(operand(lo))
         elif hi == 0x3C:
             t = signed(read(operand(lo)), 16)
         elif hi == 0x38:
@@ -100,6 +106,8 @@ def execute(source, limit=100000):
             acc = -acc
         elif word == 0xCE07:
             sxm = True
+        elif word == 0xCE06:
+            sxm = False
         elif word == 0xCE02:
             pass
         elif word == 0xCE1D:
@@ -111,9 +119,15 @@ def execute(source, limit=100000):
             if not hardware_stack:
                 return (signed(acc, 16), peak)
             pc = hardware_stack.pop()
-        elif hi in range(0xD0, 0xE0) and lo == 4:
-            acc &= words[pc] << (hi & 15)
+        elif hi in range(0xD0, 0xE0) and lo in (4, 5, 6):
+            value = words[pc] << (hi & 15)
             pc += 1
+            if lo == 4:
+                acc &= value
+            elif lo == 5:
+                acc |= value
+            else:
+                acc ^= value
         elif hi in range(0xD0, 0xE0) and lo in (1, 2, 3):
             value = extension(words[pc]) << (hi & 15)
             pc += 1
@@ -257,6 +271,59 @@ class ABIExecutionTests(unittest.TestCase):
             }
         """)
         self.assertEqual(result, 7)
+
+    def test_long_scalar_arithmetic(self):
+        result, _ = execute("""
+            long global = 100000L;
+            int main() {
+                long a = global;
+                long b = -70000L;
+                a += b;
+                if (a != 30000L) return 1;
+                a -= 100000L;
+                if (a != -70000L) return 2;
+                if (a >= -65536L) return 3;
+                if (sizeof(long) != 2) return 4;
+                if ((int)a != -4464) return 5;
+                return 42;
+            }
+        """)
+        self.assertEqual(result, 42)
+
+    def test_unsigned_long_wrap_and_shift(self):
+        result, _ = execute("""
+            unsigned long a = 0xffffffffUL;
+            int main() {
+                unsigned long b = a + 1UL;
+                if (b != 0UL) return 1;
+                b = a >> 31;
+                if (b != 1UL) return 2;
+                b = 1UL << 31;
+                if (b != 0x80000000UL) return 3;
+                if (b <= 0x7fffffffUL) return 4;
+                if ((b | 0x1234UL) != 0x80001234UL) return 5;
+                if ((a & b) != b) return 6;
+                if ((a ^ b) != 0x7fffffffUL) return 7;
+                return 42;
+            }
+        """)
+        self.assertEqual(result, 42)
+
+    def test_long_sign_and_zero_extension(self):
+        result, _ = execute("""
+            int main() {
+                int s = -2;
+                unsigned u = 65535U;
+                long a = s;
+                long b = u;
+                if (a != -2L) return 1;
+                if (b != 65535L) return 2;
+                if ((a >> 1) != -1L) return 3;
+                if (a + u != 65533L) return 4;
+                return 42;
+            }
+        """)
+        self.assertEqual(result, 42)
 
     def test_opcode_reference(self):
         asm = """.text
