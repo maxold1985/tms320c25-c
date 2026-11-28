@@ -51,3 +51,16 @@ class AllocationTests(unittest.TestCase):
         self.assertLess(len(C25Assembler(optimized,0x1000).assemble()[0]),
                         len(C25Assembler(baseline,0x1000).assemble()[0]))
         self.assertEqual(execute(source),execute(source,optimize=True))
+
+    def test_allocation_report(self):
+        report = {}
+        source = "int main(){int a=7;int b=9;return (a+b)*(a-b)+a*b;}"
+        compile_source(source, stack_frames=True, optimize=True, report=report)
+        self.assertEqual(report["format"], "c25-allocation-v1")
+        main = report["functions"]["main"]
+        self.assertGreater(main["register_temporaries"], 0)
+        self.assertLess(main["allocated_frame_words"], main["original_frame_words"])
+        for a, neighbors in main["interference"].items():
+            for b in neighbors:
+                if a in main["registers"] and b in main["registers"]:
+                    self.assertNotEqual(main["registers"][a], main["registers"][b])
