@@ -1,0 +1,2380 @@
+#!/usr/bin/env python3
+"""
+Tiny C subset compiler for the Texas Instruments TMS320C25.
+
+This is intentionally small and transparent. It accepts a practical 16-bit C
+subset and emits readable C25-style assembly that can be adapted to a specific
+TI assembler dialect if needed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import re
+import sys
+from pathlib import Path
+
+
+KEYWORDS = { "int", "return", "if", "else", "while", "for", "do", "break", "continue", "struct", "typedef", "volatile", "const", "void",
+            "uint16_t","int16_t", "sizeof",}
+C25_REGS = {f"AR{i}": i for i in range(8)}
+C25_PORTS = {f"PA{digit}": value for value, digit in enumerate("0123456789ABCDEF")}
+C25_MMR = {
+    "DRR": 0,
+    "DXR": 1,
+    "TIM": 2,
+    "PRD": 3,
+    "IMR": 4,
+    "GREG": 5,
+    "C25_DRR": 0,
+    "C25_DXR": 1,
+    "C25_TIM": 2,
+    "C25_PRD": 3,
+    "C25_IMR": 4,
+    "C25_GREG": 5,
+}
+C25_BUILTINS = {
+    "c25_lar": ["ar", "value"],
+    "c25_sar": ["ar"],
+    "c25_larp": ["ar"],
+    "c25_mar": ["ar"],
+    "c25_mar_inc": ["ar"],
+    "c25_mar_dec": ["ar"],
+    "c25_mmr_read": ["reg"],
+    "c25_mmr_write": ["reg", "value"],
+    "read_dspram": ["addr"],
+    "write_dspram": ["addr", "value"],
+    "render_begin":[],
+    "render_word": ["reg"],
+    "render_end":[],
+}
+TOKEN_RE = re.compile(
+    r"""
+    (?P<space>\s+)
+  | (?P<comment>//[^\n]*|/\*.*?\*/)
+  | (?P<string>"(?:\\.|[^"\\])*")
+  | (?P<number>0[xX][0-9a-fA-F]+|\d+)
+  | (?P<ident>[A-Za-z_][A-Za-z0-9_]*)
+  | (?P<op>\|\||&&|->|==|!=|<=|>=|\+=|-=|\*=|/=|%=|<<|>>|[+\-*/%<>=!;:,.(){}\[\]&|^])
+  | (?P<bad>.)
+    """,
+    re.VERBOSE | re.DOTALL,
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class Token:
+    kind: str
+    value: str
+    line: int
+    col: int
+
+
+class CompileError(Exception):
+    pass
+
+
+def tokenize(source: str) -> list[Token]:
+    tokens: list[Token] = []
+    line = 1
+    col = 1
+    for match in TOKEN_RE.finditer(source):
+        kind = match.lastgroup or "bad"
+        value = match.group()
+        if kind in {"space", "comment"}:
+            pass
+        elif kind == "string":
+            tokens.append(Token("string", decode_c_string(value), line, col))
+        elif kind == "number":
+            tokens.append(Token("number", value, line, col))
+        elif kind == "ident":
+            tokens.append(Token(value if value in KEYWORDS else "ident", value, line, col))
+        elif kind == "op":
+            tokens.append(Token(value, value, line, col))
+        else:
+            raise CompileError(f"{line}:{col}: unexpected character {value!r}")
+        newlines = value.count("\n")
+        if newlines:
+            line += newlines
+            col = len(value.rsplit("\n", 1)[-1]) + 1
+        else:
+            col += len(value)
+    tokens.append(Token("eof", "", line, col))
+    return tokens
+
+
+def decode_c_string(value: str) -> str:
+    result: list[str] = []
+    i = 1
+    end = len(value) - 1
+    escapes = {
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+        "\\": "\\",
+        '"': '"',
+        "0": "\0",
+    }
+    while i < end:
+        ch = value[i]
+        if ch != "\\":
+            result.append(ch)
+            i += 1
+            continue
+        i += 1
+        if i >= end:
+            raise CompileError("unterminated string escape")
+        esc = value[i]
+        result.append(escapes.get(esc, esc))
+        i += 1
+    return "".join(result)
+
+
+@dataclasses.dataclass
+class Program:
+    globals: list["Global"]
+    functions: list["Function"]
+    prototypes: dict[str, list["Param"]] = dataclasses.field(default_factory=dict)
+    structs: dict[str, "StructDef"] = dataclasses.field(default_factory=dict)
+    typedefs: dict[str, CType] = dataclasses.field(default_factory=dict)
+
+@dataclasses.dataclass
+class CType:
+    base: str = "int"
+    pointer: int = 0
+    is_const: bool = False
+    is_volatile: bool = False
+
+    def is_struct(self) -> bool:
+        return self.base.startswith("struct ")
+
+
+@dataclasses.dataclass
+class StructField:
+    name: str
+    ctype: CType
+    array_size: int = 1
+
+
+
+@dataclasses.dataclass
+class StructDef:
+    name: str
+    fields: list[StructField]
+
+@dataclasses.dataclass
+class TypedefDecl:
+    name: str
+    ctype: CType
+
+@dataclasses.dataclass
+class CastExpr:
+     ctype:CType
+     expr:Expr
+@dataclasses.dataclass
+class Global:
+    name: str
+    value: int | list[int]
+    size: int
+    ctype: CType
+
+
+@dataclasses.dataclass
+class Param:
+    name: str
+    ctype: CType
+
+
+@dataclasses.dataclass
+class Function:
+    name: str
+    params: list[Param]
+    body: "Block"
+
+
+@dataclasses.dataclass
+class Block:
+    statements: list["Stmt"]
+
+
+class Stmt:
+    pass
+
+@dataclasses.dataclass
+class VarDecl(Stmt):
+    name: str
+    ctype: CType
+    init: Expr | None = None
+
+@dataclasses.dataclass
+class Decl(Stmt):
+    name: str
+    init: "Expr | None"
+    ctype: CType = dataclasses.field(default_factory=CType)
+
+
+@dataclasses.dataclass
+class Assign(Stmt):
+    target: "Expr"
+    expr: "Expr"
+
+
+@dataclasses.dataclass
+class Return(Stmt):
+    expr: "Expr"
+
+
+@dataclasses.dataclass
+class If(Stmt):
+    cond: "Expr"
+    then_branch: Stmt
+    else_branch: "Stmt | None"
+
+
+@dataclasses.dataclass
+class While(Stmt):
+    cond: "Expr"
+    body: Stmt
+
+
+@dataclasses.dataclass
+class For(Stmt):
+    init: "Stmt | None"
+    cond: "Expr | None"
+    post: "Stmt | None"
+    body: Stmt
+
+
+@dataclasses.dataclass
+class DoWhile(Stmt):
+    body: Stmt
+    cond: "Expr"
+
+
+@dataclasses.dataclass
+class Break(Stmt):
+    pass
+
+
+@dataclasses.dataclass
+class Continue(Stmt):
+    pass
+
+
+@dataclasses.dataclass
+class InlineAsm(Stmt):
+    lines: list[str]
+
+
+@dataclasses.dataclass
+class ExprStmt(Stmt):
+    expr: "Expr"
+
+
+class Expr:
+    pass
+
+
+@dataclasses.dataclass
+class Num(Expr):
+    value: int
+
+
+@dataclasses.dataclass
+class Var(Expr):
+    name: str
+
+
+@dataclasses.dataclass
+class Unary(Expr):
+    op: str
+    expr: Expr
+
+
+@dataclasses.dataclass
+class Binary(Expr):
+    op: str
+    left: Expr
+    right: Expr
+
+
+@dataclasses.dataclass
+class Call(Expr):
+    name: str
+    args: list[Expr]
+
+
+@dataclasses.dataclass
+class Index(Expr):
+    name: str
+    index: Expr
+
+
+@dataclasses.dataclass
+class Field(Expr):
+    base: Expr
+    name: str
+
+
+@dataclasses.dataclass
+class AddressOf(Expr):
+    expr: Expr
+
+
+@dataclasses.dataclass
+class Deref(Expr):
+    expr: Expr
+
+
+class Parser:
+    def __init__(self, tokens: list[Token]):
+        self.tokens = tokens
+        self.i = 0
+        self.typedefs: dict[str, CType] = {}
+        self.structs: dict[str, StructDef] = {}
+
+    def current(self) -> Token:
+        if self.i >= len(self.tokens):
+            return self.tokens[-1]
+        return self.tokens[self.i]
+
+    def match(self, *kinds: str) -> Token | None:
+        if self.current().kind in kinds:
+            tok = self.current()
+            self.i += 1
+            return tok
+        return None
+
+    def expect(self, kind: str) -> Token:
+        tok = self.match(kind)
+        if tok is None:
+            cur = self.current()
+            raise CompileError(f"{cur.line}:{cur.col}: expected {kind}, got {cur.value or cur.kind}")
+        return tok
+    def var_decl(self):
+        ctype = self.type_spec()
+        name = self.expect("ident").value
+
+        init = None
+        if self.match("="):
+            init = self.expr()
+
+        self.expect(";")
+        return VarDecl(name, ctype, init)
+    
+    def typedef_decl(self):
+        self.expect("typedef")
+
+        if self.current().kind == "struct":
+            self.expect("struct")
+
+            struct_name = None
+            if self.current().kind == "ident":
+                struct_name = self.expect("ident").value
+
+            self.expect("{")
+
+            fields: list[Field] = []
+
+            while not self.match("}"):
+                field_type = self.type_spec()
+                field_name = self.expect("ident").value
+
+                array_size = None
+
+                if self.match("["):
+                    size_tok = self.expect("number")
+                    array_size = int(size_tok.value)
+                    self.expect("]")
+
+                self.expect(";")
+
+                fields.append(Field(
+                    name=field_name,
+                    ctype=field_type,
+                    array_size=array_size
+                ))
+
+            typedef_name = self.expect("ident").value
+            self.expect(";")
+
+            final_name = struct_name or typedef_name
+
+            self.structs[final_name] = StructDef(final_name, fields)
+            self.typedefs[typedef_name] = CType(final_name)
+
+            return
+
+        base_type = self.type_spec()
+        alias = self.expect("ident").value
+        self.expect(";")
+
+        self.typedefs[alias] = base_type
+
+    def is_const_init(self, expr: Expr) -> bool:
+        if isinstance(expr, Num):
+            return True
+
+        if isinstance(expr, CastExpr):
+            return self.is_const_init(expr.expr)
+
+        raise CompileError("global initializer must be constant")
+    def eval_const(self, expr: Expr) -> int:
+        if isinstance(expr, Num):
+            return expr.value
+
+        if isinstance(expr, CastExpr):
+            return self.eval_const(expr.expr)
+
+        raise CompileError("global initializer must be constant")
+    def sizeof_type(self, ctype):
+        if ctype.pointer:
+            return 1
+
+        if ctype.base in ("int", "uint16_t", "int16_t"):
+            return 1
+
+        struct_name = ctype.base.removeprefix("struct ")
+        if struct_name in self.structs:
+            size = 0
+
+            for field in self.structs[struct_name].fields:
+                size += self.sizeof_type(field.ctype) * field.array_size
+
+            return size
+        cur = self.current()
+        raise CompileError(f"{cur.line}:{cur.col}: unsupported void declaration")
+    
+    def parse(self) -> Program:
+        globals_: list[Global] = []
+        funcs: list[Function] = []
+        prototypes: dict[str, list[Param]] = {}
+        #structs: dict[str, StructDef] = {}
+
+        while self.current().kind != "eof":
+            print("PARSE TOP:", self.current().kind, self.current().value)
+            if self.match("typedef"):
+                name, ctype = self.typedef_definition_after_keyword()
+                self.typedefs[name] = ctype
+                continue
+            
+            if self.current().kind == "struct" and self.tokens[self.i + 2].kind == "{":
+                struct_def = self.struct_definition()
+                self.structs[struct_def.name] = struct_def
+                continue
+
+            ctype = self.type_spec()
+            intty = ctype.base
+            name = self.expect("ident").value
+            #se e const e int16 ponteiro 
+            #if ctype.is_const:
+            #    self.i +=1
+            #    if self.tokens[self.i].kind == "uint16_t":
+            #        if self.match("*"):
+            #            self.pointer += 1 
+            #            if self.expect("ident").value:
+
+            #funcoes com parametros separado por virgula
+                    
+            if self.match("("):
+                params = self.param_list()
+                
+                if self.match(";"):
+                    prototypes[name] = params
+                else:
+                    funcs.append(Function(name, params, self.block()))
+                continue
+            else:
+              
+                size = 1
+                if self.match("["):
+                    size_tok = self.expect("number")
+                    size = int(size_tok.value, 0)
+                    if size <= 0:
+                        raise CompileError(f"{size_tok.line}:{size_tok.col}: array size must be positive")
+                    self.expect("]")
+
+                value: int | list[int] = 0
+
+                if self.match("="):
+                    if self.current().kind == "{":
+                        value = self.initializer_list()
+                    else:
+                        init_expr = self.expr()
+                        if not self.is_const_init(init_expr):
+                            cur = self.current()
+                            raise CompileError(f"{cur.line}:{cur.col}: global initializer must be constant")
+                        value = self.eval_const(init_expr)
+
+                self.expect(";")
+                
+                globals_.append(Global(name, value, size, ctype))
+                print("ADD GLOBAL:", name, ctype, value, size)
+                print("AFTER GLOBAL:", self.current().kind, self.current().value)
+        return Program(globals_, funcs, prototypes, self.structs, dict(self.typedefs))
+        
+    def initializer_list(self) -> list[int]:
+        values: list[int] = []
+
+        self.expect("{")
+
+        while not self.match("}"):
+            if self.current().kind == "{":
+                values.extend(self.initializer_list())
+            else:
+                expr = self.expr()
+                if not isinstance(expr, Num):
+                    cur = self.current()
+                    raise CompileError(f"{cur.line}:{cur.col}: initializer must be constant")
+                values.append(expr.value)
+
+            self.match(",")
+
+        return values
+    
+   
+    
+    def typedef_definition_after_keyword(self):
+        # typedef struct { ... } Nome;
+        if self.match("struct") and self.match("{"):
+            fields = self.parse_struct_fields_until_close_brace()
+
+            alias = self.expect("ident").value
+            self.expect(";")
+
+            struct_def = StructDef(alias, fields)
+            self.structs[alias] = struct_def
+
+            return alias, CType("struct " + alias, 0)
+
+        # typedef int uint16_t;
+        # typedef struct Vec3 Vec3;
+        # typedef uint16_t word;
+        ctype = self.type_spec()
+        name = self.expect("ident").value
+        self.expect(";")
+
+        return name, ctype
+    
+    def struct_definition(self) -> StructDef:
+        self.expect("struct")
+
+        name = None
+        if self.current().kind == "ident":
+            name = self.expect("ident").value
+        self.expect("{")
+
+        fields: list[StructField] = []
+
+        while not self.match("}"):
+            field_type = self.type_spec()
+            field_name = self.expect("ident").value
+            array_size = None
+
+            if self.match("["):
+                size_tok = self.expect("number")
+                array_size = int(size_tok.value)
+                self.expect("]")
+                #cur = self.current()
+                #raise CompileError(f"{cur.line}:{cur.col}: struct array fields are not supported")
+
+            self.expect(";")
+
+            # C25: cada campo aceito aqui ocupa 1 word.
+            # Aceita:
+            #   int x;
+            #   int *p;
+            #   struct Node *next;
+            #
+            # Bloqueia:
+            #   struct Vec3 v;      // struct dentro de struct ainda não
+            #   struct Node **pp;   // ponteiro duplo ainda não
+            if field_type.is_struct() and field_type.pointer == 0:
+                cur = self.current()
+                raise CompileError(
+                    f"{cur.line}:{cur.col}: nested struct fields are not supported; use struct pointer"
+                )
+
+            if field_type.pointer > 1:
+                cur = self.current()
+                raise CompileError(f"{cur.line}:{cur.col}: pointer-to-pointer fields are not supported")
+
+            fields.append(StructField(field_name, field_type, array_size))
+
+        self.expect(";")
+        if name is None:
+            name = "<anonymous>"
+        return StructDef(name, fields)
+
+    def parse_struct_fields_until_close_brace(self) -> list[StructField]:
+        fields: list[StructField] = []
+
+        while not self.match("}"):
+            field_type = self.type_spec()
+
+            while True:
+                field_name = self.expect("ident").value
+                array_size = 1
+
+                if self.match("["):
+                    size_tok = self.expect("number")
+                    array_size = int(size_tok.value, 0)
+                    if array_size <= 0:
+                        raise CompileError(
+                            f"{size_tok.line}:{size_tok.col}: array size must be positive"
+                        )
+                    self.expect("]")
+
+                fields.append(StructField(field_name, field_type, array_size))
+
+                if not self.match(","):
+                    break
+
+            self.expect(";")
+
+        return fields
+    
+    def is_type_start(self) -> bool:
+        tok = self.current()
+
+        return (
+            tok.kind in {
+                "const",
+                "volatile",
+                "int",
+                "uint16_t",
+                "int16_t",
+                "void",
+                "struct",
+            }
+            or tok.value in {
+                "const",
+                "volatile",
+                "int",
+                "uint16_t",
+                "int16_t",
+                "void",
+                "struct",
+            }
+            or (tok.kind == "ident" and tok.value in self.typedefs)
+        )
+    
+    def type_spec(self) -> CType:
+        pointer = 0
+        is_const = False
+        is_volatile = False
+
+        while self.current().kind in ("const", "volatile"):
+            if self.match("const"):
+                is_const = True
+                continue
+            if self.match("volatile"):
+                is_volatile = True
+                continue
+        #self.i += 1    
+        tok = self.current()
+        if tok.kind == "int":
+            self.i += 1
+            base = "int"
+        elif tok.kind == "uint16_t":
+            self.i += 1
+            base = "uint16_t"
+
+        elif tok.kind == "int16_t":
+            self.i += 1
+            base = "int16_t"
+        elif tok.kind == "void":
+            self.i += 1
+            base = "void"
+     
+        elif tok.kind == "struct":
+            self.i += 1
+            name = self.expect("ident").value
+            base = "struct " + name
+                
+
+        elif tok.kind == "ident" and tok.value in self.typedefs:
+            alias = tok.value
+            self.i += 1
+            aliased = self.typedefs[alias]
+
+            base = aliased.base
+            pointer = aliased.pointer
+            is_const = is_const or aliased.is_const
+            is_volatile = is_volatile or aliased.is_volatile
+
+        else:
+            raise CompileError(f"{tok.line}:{tok.col}: expected type")
+        
+        while self.match("*"):
+            pointer += 1
+
+        return CType(
+            base=base,
+            pointer=pointer,
+            is_const=is_const,
+            is_volatile=is_volatile,
+        )
+    
+    def function_tail(self, name: str) -> Function:
+        return Function(name, self.param_list(), self.block())
+
+    def param_list(self):
+        params = []
+
+        if self.match(")"):
+            return params
+
+        if self.match("void"):
+            self.expect(")")
+            return params
+
+        while True:
+            ctype = self.type_spec()
+            pname = self.expect("ident").value
+
+            params.append(Param(pname, ctype))
+
+            if self.match(")"):
+                break
+
+            self.expect(",")
+
+        return params
+
+    def block(self) -> Block:
+        self.expect("{")
+        statements: list[Stmt] = []
+        while not self.match("}"):
+            statements.append(self.statement())
+        return Block(statements)
+
+    def statement(self) -> Stmt:
+        if self.is_inline_asm_start():
+            return self.inline_asm_statement()
+        if self.is_type_start():
+            ctype = self.type_spec()
+            name = self.expect("ident").value
+
+            init = None
+            if self.match("="):
+                init = self.expr()
+
+            self.expect(";")
+            return VarDecl(name, ctype, init)
+        if self.current().kind == "{":
+            return self.block()
+        if self.is_type_start():
+            ctype = self.type_spec()
+            name = self.expect("ident").value
+            if self.match("["):
+                size_tok = self.expect("number")
+                size = int(size_tok.value, 0)
+                if size <= 0:
+                    raise CompileError(f"{size_tok.line}:{size_tok.col}: array size must be positive")
+                self.expect("]")
+                self.expect(";")
+                return Decl(f"{name}[{size}]", None, ctype)
+            init = self.expr() if self.match("=") else None
+            self.expect(";")
+            return Decl(name, init, ctype)
+        if self.match("return"):
+            expr = self.expr()
+            self.expect(";")
+            return Return(expr)
+        if self.match("if"):
+            self.expect("(")
+            cond = self.expr()
+            self.expect(")")
+            then_branch = self.statement()
+            else_branch = self.statement() if self.match("else") else None
+            return If(cond, then_branch, else_branch)
+        if self.match("while"):
+            self.expect("(")
+            cond = self.expr()
+            self.expect(")")
+            return While(cond, self.statement())
+        if self.match("do"):
+            body = self.statement()
+            self.expect("while")
+            self.expect("(")
+            cond = self.expr()
+            self.expect(")")
+            self.expect(";")
+            return DoWhile(body, cond)
+        if self.match("for"):
+            self.expect("(")
+            init = None if self.match(";") else self.simple_statement(expect_semicolon=True)
+            cond = None if self.match(";") else self.expr()
+            if cond is not None:
+                self.expect(";")
+            post = None if self.match(")") else self.simple_statement(expect_semicolon=False)
+            self.expect(")")
+            return For(init, cond, post, self.statement())
+        if self.match("break"):
+            self.expect(";")
+            return Break()
+        if self.match("continue"):
+            self.expect(";")
+            return Continue()
+        simple = self.simple_statement(expect_semicolon=True)
+        return simple
+
+    def is_inline_asm_start(self) -> bool:
+        tok = self.current()
+        return tok.kind == "ident" and tok.value in {"asm", "__asm", "__asm__"}
+
+    def inline_asm_statement(self) -> InlineAsm:
+        self.i += 1
+        self.match("volatile")
+        self.expect("(")
+        parts: list[str] = []
+        parts.append(self.expect("string").value)
+        while self.current().kind == "string":
+            parts.append(self.expect("string").value)
+        self.expect(")")
+        self.expect(";")
+        lines: list[str] = []
+        for part in parts:
+            lines.extend(part.splitlines())
+        return InlineAsm(lines)
+        
+    def simple_statement(self, expect_semicolon: bool) -> Stmt:
+        mark = self.i
+        target = self.unary()
+        if self.current().kind in {"=", "+=", "-=", "*=", "/=", "%="} and isinstance(target, (Var, Index, Field, Deref)):
+            op = self.expect(self.current().kind).kind
+            expr = self.expr()
+            if expect_semicolon:
+                self.expect(";")
+            if op != "=":
+                expr = Binary(op[0], target, expr)
+            return Assign(target, expr)
+        self.i = mark
+        expr = self.expr()
+        if expect_semicolon:
+            self.expect(";")
+        return ExprStmt(expr)
+
+    def expr(self) -> Expr:
+        return self.logical_or()
+
+    def logical_or(self) -> Expr:
+        node = self.logical_and()
+        while tok := self.match("||"):
+            node = Binary(tok.kind, node, self.logical_and())
+        return node
+
+    def logical_and(self) -> Expr:
+        node = self.bit_or()
+        while tok := self.match("&&"):
+            node = Binary(tok.kind, node, self.bit_or())
+        return node
+
+    def bit_or(self) -> Expr:
+        node = self.bit_xor()
+        while tok := self.match("|"):
+            node = self.fold_binary(tok.kind, node, self.bit_xor())
+        return node
+
+    def bit_xor(self) -> Expr:
+        node = self.bit_and()
+        while tok := self.match("^"):
+            node = self.fold_binary(tok.kind, node, self.bit_and())
+        return node
+
+    def bit_and(self) -> Expr:
+        node = self.equality()
+        while tok := self.match("&"):
+            node = self.fold_binary(tok.kind, node, self.equality())
+        return node
+
+    def equality(self) -> Expr:
+        node = self.relation()
+        while tok := self.match("==", "!="):
+            node = Binary(tok.kind, node, self.relation())
+        return node
+
+    def relation(self) -> Expr:
+        node = self.shift()
+        while tok := self.match("<", "<=", ">", ">="):
+            node = Binary(tok.kind, node, self.shift())
+        return node
+
+    def shift(self) -> Expr:
+        node = self.add()
+        while tok := self.match("<<", ">>"):
+            node = self.fold_binary(tok.kind, node, self.add())
+        return node
+
+    def add(self) -> Expr:
+        node = self.mul()
+        while tok := self.match("+", "-"):
+            node = self.fold_binary(tok.kind, node, self.mul())
+        return node
+
+    def mul(self) -> Expr:
+        node = self.unary()
+        while tok := self.match("*", "/", "%"):
+            node = self.fold_binary(tok.kind, node, self.unary())
+        return node
+
+    def fold_binary(self, op: str, left: Expr, right: Expr) -> Expr:
+        if isinstance(left, Num) and isinstance(right, Num):
+            if op == "+":
+                return Num(left.value + right.value)
+            if op == "-":
+                return Num(left.value - right.value)
+            if op == "*":
+                return Num(left.value * right.value)
+            if op == "/" and right.value != 0:
+                return Num(left.value // right.value)
+            if op == "%" and right.value != 0:
+                return Num(left.value % right.value)
+            if op == "&":
+                return Num(left.value & right.value)
+            if op == "|":
+                return Num(left.value | right.value)
+            if op == "^":
+                return Num(left.value ^ right.value)
+            if op == "<<":
+                return Num(left.value << right.value)
+            if op == ">>":
+                return Num(left.value >> right.value)
+        return Binary(op, left, right)
+
+    def unary(self) -> Expr:
+        if self.match("sizeof"):
+            self.expect("(")
+
+            ctype = self.type_spec()
+
+            self.expect(")")
+
+            return Num(self.sizeof_type(ctype))
+        
+        if tok := self.match("+", "-", "!"):
+            return Unary(tok.kind, self.unary())
+
+        if self.match("&"):
+            return AddressOf(self.unary())
+
+        if self.match("*"):
+            return Deref(self.unary())
+
+        if self.match("("):
+            save = self.i
+
+            if self.is_type_start():
+                try:
+                    ctype = self.type_spec()
+                    self.expect(")")
+                    expr = self.unary()
+                    return CastExpr(ctype, expr)
+                except CompileError:
+                    self.i = save
+
+            expr = self.expr()
+            self.expect(")")
+            return expr
+
+        return self.primary()
+
+    def primary(self) -> Expr:
+        if tok := self.match("number"):
+            return Num(int(tok.value, 0))
+
+        if tok := self.match("ident"):
+            if self.match("("):
+                args: list[Expr] = []
+                if not self.match(")"):
+                    while True:
+                        args.append(self.expr())
+                        if self.match(")"):
+                            break
+                        self.expect(",")
+                return Call(tok.value, args)
+
+            node: Expr = Var(tok.value)
+
+            while True:
+                if self.match("["):
+                    index = self.expr()
+                    self.expect("]")
+                    node = Index(self.expr_name(node), index)
+                    continue
+
+                if self.match("."):
+                    node = Field(node, self.expect("ident").value)
+                    continue
+
+                if self.match("->"):
+                    node = Field(Deref(node), self.expect("ident").value)
+                    continue
+
+                break
+
+            return node
+
+        if self.match("("):
+            save = self.i
+            node = self.expr()
+            self.expect(")")
+            return node
+
+        cur = self.current()
+        raise CompileError(f"{cur.line}:{cur.col}: expected expression")
+
+    def expr_name(self, expr: Expr) -> str:
+        if isinstance(expr, Var):
+            return expr.name
+        cur = self.current()
+        raise CompileError(f"{cur.line}:{cur.col}: array indexing is supported only on named arrays")
+
+    def const_index(self, expr: Expr) -> int:
+        if not isinstance(expr, Num):
+            cur = self.current()
+            raise CompileError(f"{cur.line}:{cur.col}: dynamic array index is not supported by this backend")
+        return expr.value
+
+
+class CodeGen:
+    def __init__(self):
+        self.lines: list[str] = []
+        self.label_id = 0
+        self.temp_id = 0
+        self.globals: set[str] = set()
+        self.global_types: dict[str, CType] = {}
+        self.global_sizes: dict[str, int] = {}
+        self.structs: dict[str, StructDef] = {}
+        self.locals: dict[str, str] = {}
+        self.local_types: dict[str, CType] = {}
+        self.pointer_aliases: dict[str, str] = {}
+        self.data_symbols: set[str] = set()
+        self.function_params: dict[str, list[str]] = {}
+        self.loop_stack: list[tuple[str, str]] = []
+
+    def label(self, prefix: str) -> str:
+        self.label_id += 1
+        return f"{prefix}_{self.label_id}"
+
+    def temp(self) -> str:
+        self.temp_id += 1
+        name = f"__tmp_{self.temp_id}"
+        self.data_symbols.add(name)
+        return name
+
+    def emit(self, line: str = "") -> None:
+        self.lines.append(line)
+
+    def compile(self, program: Program) -> str:
+        print("GLOBALS:", [g.name for g in program.globals])
+        print("FUNCTIONS:", [f.name for f in program.functions])
+        self.globals = {g.name for g in program.globals}
+        self.global_types = {g.name: g.ctype for g in program.globals}
+        self.global_sizes = {g.name: g.size for g in program.globals}
+        self.structs = program.structs
+        self.function_params = {
+        **C25_BUILTINS,
+        **{name: [p.name for p in params] for name, params in program.prototypes.items()},
+        **{fn.name: [p.name for p in fn.params] for fn in program.functions},
+        }
+        self.emit("; generated by c25cc.py")
+        self.emit("; subset: 16-bit int, structs flattened to fields, limited static pointers, C25 AR intrinsics")
+        self.emit("")
+        self.emit(".text")
+        for fn in program.functions:
+            self.function(fn)
+        self.emit("")
+        self.emit(".data")
+        for g in program.globals:
+            values = g.value if isinstance(g.value, list) else [g.value]
+
+            if g.ctype.is_struct() and g.ctype.pointer == 0:
+                fields = self.struct_fields(g.ctype)
+
+                for i, field in enumerate(fields):
+                    v = values[i] if i < len(values) else 0
+                    self.emit(f"{g.name}_{field}: .word {self.word(v)}")
+
+            elif g.size == 1:
+                v = values[0] if values else 0
+                self.emit(f"{g.name}: .word {self.word(v)}")
+
+            else:
+                for i in range(g.size):
+                    v = values[i] if i < len(values) else 0
+                    self.emit(f"{g.name}_{i}: .word {self.word(v)}")
+        for sym in sorted(self.data_symbols):
+            self.emit(f"{sym}: .word 0")
+        return "\n".join(self.lines) + "\n"
+
+    def word(self, value: int) -> int:
+        value &= 0xFFFF
+        return value - 0x10000 if value & 0x8000 else value
+
+    def function(self, fn: Function) -> None:
+        self.locals = {}
+        self.local_types = {}
+        self.pointer_aliases = {}
+        for param in fn.params:
+            self.locals[param.name] = f"{fn.name}_{param.name}"
+            self.local_types[param.name] = param.ctype
+            self.data_symbols.add(self.locals[param.name])
+        self.emit(f".global {fn.name}")
+        self.emit(f"{fn.name}:")
+        if fn.params:
+            self.emit("    ; parameters are memory ABI symbols, loaded by caller/stub")
+        self.statement(fn.body, fn)
+        if not fn.body.statements or not isinstance(fn.body.statements[-1], Return):
+            self.emit("    RET")
+        self.emit("")
+
+    def func_name(self, func) -> str:
+        return func.name if hasattr(func, "name") else str(func)
+
+    def symbol(self, name: str, func) -> str:
+        if name in self.locals:
+            return self.locals[name]
+        if name in self.globals:
+            return name
+        local = f"{self.func_name(func)}_{name}"
+        self.locals[name] = local
+        self.data_symbols.add(local)
+        return local
+
+    def struct_fields(self, ctype: CType) -> list[str]:
+        name = ctype.base.removeprefix("struct ")
+        if name not in self.structs:
+            raise CompileError(f"unknown struct {name}")
+        result: list[str] = []
+        for field in self.structs[name].fields:
+            array_size = field.array_size or 1
+            if field.ctype.is_struct() and field.ctype.pointer == 0:
+                for child in self.struct_fields(field.ctype):
+                    result.append(f"{field.name}_{child}")
+                continue
+            if array_size > 1:
+                for i in range(array_size):
+                    result.append(f"{field.name}_{i}")
+                continue
+            result.append(field.name)
+        return result
+
+    def field_base_name(self, expr: Field) -> str:
+        base = expr.base
+        while isinstance(base, Field):
+            base = base.base
+        if not isinstance(base, Var):
+            raise CompileError("nested struct field access is not supported")
+        return base.name
+
+    def declare_symbol(self, name: str, ctype: CType, func) -> None:
+        fn = self.func_name(func)
+        if ctype.is_struct() and ctype.pointer == 0:
+            self.local_types[name] = ctype
+            for field in self.struct_fields(ctype):
+                self.data_symbols.add(f"{fn}_{name}_{field}")
+            return
+        self.local_types[name] = ctype
+        self.symbol(name, func)
+
+    def lvalue_symbol(self, target: Expr, func) -> str:
+        if isinstance(target, Var):
+            return self.symbol(target.name, func)
+        if isinstance(target, Index):
+            return self.index_symbol(target, func)
+        if isinstance(target, Field):
+            return self.field_symbol(target, func)
+        if isinstance(target, Deref):
+            return self.deref_symbol(target, func)
+        raise CompileError(f"expression is not assignable: {target!r}")
+
+    def field_symbol(self, expr: Field, func) -> str:
+        fn = self.func_name(func)
+        base = self.field_base_name(expr)
+        ctype = self.local_types.get(base) or self.global_types.get(base)
+        if ctype is None or not ctype.is_struct() or ctype.pointer:
+            raise CompileError(f"{base} is not a struct value")
+        member = self.flatten_member(expr)
+        prefix = base + "_"
+        field_name = member[len(prefix):] if member.startswith(prefix) else expr.name
+        if field_name not in self.struct_fields(ctype):
+            raise CompileError(f"struct {ctype.base} has no field {field_name}")
+        if base in self.globals:
+            return member
+        return f"{fn}_{member}"
+
+    def address_symbol(self, expr: Expr, func) -> str:
+        if isinstance(expr, Var) and expr.name in self.globals and self.global_sizes.get(expr.name, 1) > 1:
+            return f"{expr.name}_0"
+        return self.lvalue_symbol(expr, func)
+
+    def deref_symbol(self, expr: Deref, func) -> str:
+        if isinstance(expr.expr, Var):
+            pointer_sym = self.symbol(expr.expr.name, func)
+            if pointer_sym in self.pointer_aliases:
+                return self.pointer_aliases[pointer_sym]
+        #raise CompileError("cannot dereference pointer: only local static aliases from p = &value are supported")
+        if isinstance(expr, Deref):
+            # ACC = endereço guardado no ponteiro
+            self.expr(expr.expr, func)
+
+            # temp guarda o endereço
+            self.data_symbols.add("__ptr_tmp")
+            self.emit("    SACL __ptr_tmp")
+
+            # carregar memória apontada
+            self.emit("    LAR AR0, __ptr_tmp")
+            self.emit("    LAC *")
+            return
+    def statement(self, stmt: Stmt, func: str) -> None:
+        if isinstance(stmt, VarDecl):
+            if stmt.ctype.is_struct() and stmt.ctype.pointer == 0:
+                self.declare_symbol(stmt.name, stmt.ctype, func)
+                if stmt.init is not None:
+                    raise CompileError("local struct initializers are not supported")
+                return
+
+            sym = f"{func.name}_{stmt.name}"
+            self.locals[stmt.name] = sym
+            self.local_types[stmt.name] = stmt.ctype
+            self.data_symbols.add(sym)
+
+            if stmt.init is not None:
+                self.expr(stmt.init, func)
+                self.emit(f"    SACL {sym}")
+
+            return
+        if isinstance(stmt, InlineAsm):
+            self.inline_asm(stmt)
+            return
+        if isinstance(stmt, Block):
+            for child in stmt.statements:
+                self.statement(child, func)
+        elif isinstance(stmt, Decl):
+            array_match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\[(\d+)\]", stmt.name)
+            if array_match:
+                base = array_match.group(1)
+                size = int(array_match.group(2))
+                for i in range(size):
+                    self.data_symbols.add(f"{func}_{base}_{i}")
+                return
+            self.declare_symbol(stmt.name, stmt.ctype, func)
+            if stmt.init is not None:
+                self.expr(stmt.init, func)
+                self.emit(f"    SACL {self.symbol(stmt.name, func)}")
+        elif isinstance(stmt, Assign):
+            if isinstance(stmt.expr, AddressOf) and isinstance(stmt.target, Var):
+                pointer_sym = self.symbol(stmt.target.name, func)
+                self.pointer_aliases[pointer_sym] = self.address_symbol(stmt.expr.expr, func)
+                self.emit("    LACK 0")
+                self.emit(f"    SACL {pointer_sym}")
+                return
+            if isinstance(stmt.target, Deref):
+                value = self.temp()
+                self.expr(stmt.expr, func)
+                self.emit(f"    SACL {value}")
+                if isinstance(stmt.target.expr, Var):
+                    pointer_sym = self.symbol(stmt.target.expr.name, func)
+                    if pointer_sym in self.pointer_aliases:
+                        self.emit(f"    LACL {value}")
+                        self.emit(f"    SACL {self.pointer_aliases[pointer_sym]}")
+                        return
+                self.expr(stmt.target.expr, func)
+                self.data_symbols.add("__ptr_tmp")
+                self.emit("    SACL __ptr_tmp")
+                self.emit("    LAR AR0, __ptr_tmp")
+                self.emit(f"    LACL {value}")
+                self.emit("    SACL *")
+                return
+            self.expr(stmt.expr, func)
+            self.emit(f"    SACL {self.lvalue_symbol(stmt.target, func)}")
+        elif isinstance(stmt, Return):
+            self.expr(stmt.expr, func)
+            self.emit("    RET")
+        elif isinstance(stmt, If):
+            else_label = self.label("else")
+            end_label = self.label("endif")
+            self.expr(stmt.cond, func)
+            self.emit(f"    BZ {else_label}")
+            self.statement(stmt.then_branch, func)
+            self.emit(f"    B {end_label}")
+            self.emit(f"{else_label}:")
+            if stmt.else_branch is not None:
+                self.statement(stmt.else_branch, func)
+            self.emit(f"{end_label}:")
+        elif isinstance(stmt, While):
+            start = self.label("while")
+            end = self.label("endwhile")
+            self.loop_stack.append((start, end))
+            self.emit(f"{start}:")
+            self.expr(stmt.cond, func)
+            self.emit(f"    BZ {end}")
+            self.statement(stmt.body, func)
+            self.emit(f"    B {start}")
+            self.emit(f"{end}:")
+            self.loop_stack.pop()
+        elif isinstance(stmt, For):
+            start = self.label("for")
+            post = self.label("for_post")
+            end = self.label("endfor")
+            if stmt.init is not None:
+                self.statement(stmt.init, func)
+            self.loop_stack.append((post, end))
+            self.emit(f"{start}:")
+            if stmt.cond is not None:
+                self.expr(stmt.cond, func)
+                self.emit(f"    BZ {end}")
+            self.statement(stmt.body, func)
+            self.emit(f"{post}:")
+            if stmt.post is not None:
+                self.statement(stmt.post, func)
+            self.emit(f"    B {start}")
+            self.emit(f"{end}:")
+            self.loop_stack.pop()
+        elif isinstance(stmt, DoWhile):
+            start = self.label("do")
+            test = self.label("do_test")
+            end = self.label("enddo")
+            self.loop_stack.append((test, end))
+            self.emit(f"{start}:")
+            self.statement(stmt.body, func)
+            self.emit(f"{test}:")
+            self.expr(stmt.cond, func)
+            self.emit(f"    BNZ {start}")
+            self.emit(f"{end}:")
+            self.loop_stack.pop()
+        elif isinstance(stmt, Break):
+            if not self.loop_stack:
+                raise CompileError("break outside loop")
+            self.emit(f"    B {self.loop_stack[-1][1]}")
+        elif isinstance(stmt, Continue):
+            if not self.loop_stack:
+                raise CompileError("continue outside loop")
+            self.emit(f"    B {self.loop_stack[-1][0]}")
+        elif isinstance(stmt, ExprStmt):
+            self.expr(stmt.expr, func)
+        else:
+            raise CompileError(f"internal error: unknown statement {stmt!r}")
+
+    def inline_asm(self, stmt: InlineAsm) -> None:
+        for raw in stmt.lines:
+            line = raw.strip()
+            if not line:
+                continue
+            if line.endswith(":") or line.startswith("."):
+                self.emit(line)
+            else:
+                self.emit(f"    {line}")
+
+    def expr(self, expr: Expr, func: str) -> None:
+        if isinstance(expr, Num):
+            value = self.word(expr.value)
+            if 0 <= value <= 255:
+                self.emit(f"    LACK {value}")
+            else:
+                self.emit(f"    LALK {value}")
+        elif isinstance(expr, Var):
+            self.emit(f"    LACL {self.symbol(expr.name, func)}")
+        elif isinstance(expr, Index):
+            if isinstance(expr.index, Num):
+                sym = self.index_symbol(expr, func)
+                self.emit(f"    LAC {sym}")
+                return
+            idx = self.temp()
+            self.expr(expr.index, func)
+            self.emit(f"    SACL {idx}")
+
+            ctype = self.local_types.get(expr.name) or self.global_types.get(expr.name)
+            if ctype is not None and ctype.pointer:
+                self.emit(f"    LACL {self.symbol(expr.name, func)}")
+            else:
+                base = self.index_symbol(Index(expr.name, Num(0)), func)
+                self.emit(f"    LALK {base}")
+            self.emit(f"    ADD {idx}")
+            self.data_symbols.add("__ptr_tmp")
+            self.emit("    SACL __ptr_tmp")
+            self.emit("    LAR AR0, __ptr_tmp")
+            self.emit("    LAC *")
+            return
+        elif isinstance(expr, Field):
+            self.emit(f"    LACL {self.field_symbol(expr, func)}")
+        elif isinstance(expr, AddressOf):
+            self.emit(f"    LALK {self.address_symbol(expr.expr, func)}")
+        elif isinstance(expr, Deref):
+            if isinstance(expr.expr, Var):
+                pointer_sym = self.symbol(expr.expr.name, func)
+                if pointer_sym in self.pointer_aliases:
+                    self.emit(f"    LACL {self.pointer_aliases[pointer_sym]}")
+                    return
+            self.expr(expr.expr, func)
+            self.data_symbols.add("__ptr_tmp")
+            self.emit("    SACL __ptr_tmp")
+            self.emit("    LAR AR0, __ptr_tmp")
+            self.emit("    LAC *") 
+        elif isinstance(expr, Call):
+            if expr.name in C25_BUILTINS:
+                self.builtin_call(expr, func)
+                return
+            params = self.function_params.get(expr.name)
+            if params is None:
+                raise CompileError(f"unknown function {expr.name}")
+            if len(params) != len(expr.args):
+                raise CompileError(f"{expr.name} expects {len(params)} args, got {len(expr.args)}")
+            for param, arg in zip(params, expr.args):
+                self.expr(arg, func)
+                self.emit(f"    SACL {expr.name}_{param}")
+                self.data_symbols.add(f"{expr.name}_{param}")
+            self.emit(f"    CALL {expr.name}")
+        elif isinstance(expr, Unary):
+            self.expr(expr.expr, func)
+            if expr.op == "-":
+                self.emit("    NEG")
+            elif expr.op == "!":
+                done = self.label("not_done")
+                true = self.label("not_true")
+                self.emit(f"    BZ {true}")
+                self.emit("    LACK 0")
+                self.emit(f"    B {done}")
+                self.emit(f"{true}:")
+                self.emit("    LACK 1")
+                self.emit(f"{done}:")
+        elif isinstance(expr, Binary):
+            self.binary(expr, func)
+        elif isinstance(expr, CastExpr):
+            return self.expr(expr.expr,func)
+      
+           
+        else:
+            raise CompileError(f"internal error: unknown expression {expr!r}")
+
+    def ar_index(self, expr: Expr) -> int:
+        if isinstance(expr, Num):
+            value = expr.value
+        elif isinstance(expr, Var) and expr.name in C25_REGS:
+            value = C25_REGS[expr.name]
+        else:
+            raise CompileError("C25 auxiliary register argument must be AR0..AR7 or constant 0..7")
+        if value < 0 or value > 7:
+            raise CompileError("C25 auxiliary register index must be 0..7")
+        return value
+
+    def mmr_addr(self, expr: Expr) -> int:
+        if isinstance(expr, Num):
+            value = expr.value
+        elif isinstance(expr, Var) and expr.name in C25_MMR:
+            value = C25_MMR[expr.name]
+        else:
+            raise CompileError("C25 memory-mapped register must be DRR, DXR, TIM, PRD, IMR, GREG, or constant 0..5")
+        if value < 0 or value > 5:
+            raise CompileError("C25 memory-mapped register address must be 0..5")
+        return value
+    def emit_render_begin(self):
+        self.emit("        LACK    0010h")
+        self.emit("        OUT     PA8")
+        self.emit("wait_render:")
+        self.emit("        IN      PA9")
+        self.emit("        ANDK    0001h")
+        self.emit("        BNZ     wait_render")
+        self.emit("        LACK    0011h")
+        self.emit("        OUT     PA8")
+        self.emit("        LACK    0010h")
+        self.emit("        OUT     PAF")
+
+
+    def emit_render_end(self):
+        self.emit("        LACK    0011h")
+        self.emit("        OUT     PAF")
+        self.emit("        LACK    0010h")
+        self.emit("        OUT     PA9")
+        self.emit("        LACK    0011h")
+        self.emit("        OUT     PA9")
+
+
+    def emit_send_poly(self):
+        self.emit_render_begin()
+
+        for i in range(28):
+            name = f"p{i:02d}"
+            self.emit(f"        LAC     {name}")
+            self.emit(f"        SACL    __out_tmp")
+            self.emit(f"        LAR     AR0, __out_tmp")
+            self.emit(f"        OUT     *, PAC")
+
+        self.emit_render_end()
+    def emit_render_word(self, expr):
+        self.data_symbols.add("__out_tmp")
+        self.gen_expr_to_acc(expr)
+
+        self.emit("        SACL    __out_tmp")
+        self.emit("        LAR     AR0, __out_tmp")
+        self.emit("        OUT     *, PAC")
+
+    def gen_expr_to_acc(self, expr):
+        if isinstance(expr, Num):
+            self.emit(f"        LACK    {expr.value}")
+            return
+
+        if isinstance(expr, Var):
+            self.emit(f"        LAC     {expr.name}")
+            return
+
+        if isinstance(expr, Field):
+            name = self.flatten_member(expr)
+            self.emit(f"        LAC     {name}")
+            return
+
+        if isinstance(expr, Call):
+            self.gen_call_expr_to_acc(expr)
+            return
+        #if isinstance(expr, Unary):
+         #   self.gen_unary_to_acc(expr)
+         #   return
+
+        if isinstance(expr, Index):
+            name = self.index_symbol(expr)
+            self.emit(f"        LAC     {name}")
+            return
+        if isinstance(expr, Binary):
+            self.gen_binop_to_acc(expr)
+            return
+
+        raise CompileError(f"expressao nao suportada: {expr}")
+
+    def gen_binop_to_acc(self, expr):
+        left = self.temp()
+        self.gen_expr_to_acc(expr.left)
+        self.emit(f"        SACL    {left}")
+        self.gen_expr_to_acc(expr.right)
+        if expr.op == "+":
+            self.emit(f"        ADD     {left}")
+        elif expr.op == "-":
+            right = self.temp()
+            self.emit(f"        SACL    {right}")
+            self.emit(f"        LAC     {left}")
+            self.emit(f"        SUB     {right}")
+        elif expr.op == "&":
+            self.emit(f"        AND     {left}")
+        elif expr.op == "|":
+            self.emit(f"        OR      {left}")
+        elif expr.op == "^":
+            self.emit(f"        XOR     {left}")
+        elif expr.op == "<<":
+            count = self.temp()
+            one = self.temp()
+            done = self.label("shl_done")
+            loop = self.label("shl_loop")
+            self.emit(f"        SACL    {count}")
+            self.emit(f"        LACK    1")
+            self.emit(f"        SACL    {one}")
+            self.emit(f"        LAC     {left}")
+            self.emit(f"{loop}:")
+            self.emit(f"        LACL    {count}")
+            self.emit(f"        BZ      {done}")
+            self.emit(f"        LACL    {count}")
+            self.emit(f"        SUB     {one}")
+            self.emit(f"        SACL    {count}")
+            self.emit(f"        LAC     {left}")
+            self.emit(f"        ADD     {left}")
+            self.emit(f"        SACL    {left}")
+            self.emit(f"        B       {loop}")
+            self.emit(f"{done}:")
+            self.emit(f"        LAC     {left}")
+        elif expr.op == ">>":
+            count = self.temp()
+            one = self.temp()
+            two = self.temp()
+            done = self.label("shr_done")
+            loop = self.label("shr_loop")
+            self.emit(f"        SACL    {count}")
+            self.emit(f"        LACK    1")
+            self.emit(f"        SACL    {one}")
+            self.emit(f"        LACK    2")
+            self.emit(f"        SACL    {two}")
+            self.emit(f"        LAC     {left}")
+            self.emit(f"{loop}:")
+            self.emit(f"        LACL    {count}")
+            self.emit(f"        BZ      {done}")
+            self.emit(f"        LACL    {count}")
+            self.emit(f"        SUB     {one}")
+            self.emit(f"        SACL    {count}")
+            self.emit(f"        LAC     {left}")
+            self.emit(f"        DIV     {two}")
+            self.emit(f"        SACL    {left}")
+            self.emit(f"        B       {loop}")
+            self.emit(f"{done}:")
+            self.emit(f"        LAC     {left}")
+        else:
+            raise CompileError(f"operador nao suportado em builtin: {expr.op}")
+        
+    def flatten_member(self, expr):
+        parts = []
+
+        while isinstance(expr, Field):
+            parts.append(expr.name)
+            expr = expr.base
+
+        if isinstance(expr, Var):
+            parts.append(expr.name)
+        else:
+            raise CompileError("acesso de struct invalido")
+
+        parts.reverse()
+        return "_".join(parts)
+    
+    def gen_call_expr_to_acc(self, call):
+        if call.name == "read_dspram":
+            if len(call.args) != 1:
+                raise CompileError("read_dspram(addr) espera 1 argumento")
+
+            addr = call.args[0]
+
+            if isinstance(addr, Num):
+                self.emit(f"        LAR     AR0, {addr.value:04X}h")
+            else:
+                addr_tmp = self.temp()
+                self.gen_expr_to_acc(addr)
+                self.emit(f"        SACL    {addr_tmp}")
+                self.emit(f"        LAR     AR0, {addr_tmp}")
+            self.emit("        LAC     *")
+            return
+        raise CompileError(f"funcao nao pode ser usada como expressao: {call.name}")
+    
+    def lvalue_symbol(self, expr: Expr, func=None) -> str:
+        if func is not None:
+            if isinstance(expr, Var):
+                return self.symbol(expr.name, func)
+            if isinstance(expr, Index):
+                return self.index_symbol(expr, func)
+            if isinstance(expr, Field):
+                return self.field_symbol(expr, func)
+            if isinstance(expr, Deref):
+                return self.deref_symbol(expr, func)
+            raise CompileError(f"expression is not assignable: {expr!r}")
+
+        if isinstance(expr, Var):
+            return expr.name
+
+        if isinstance(expr, Field):
+            return self.flatten_member(expr)
+
+        if isinstance(expr, Index):
+            return self.index_symbol(expr)
+
+        raise CompileError("destino de atribuicao invalido")
+    def gen_assign(self, target: Expr, value: Expr):
+        self.gen_expr_to_acc(value)
+
+        name = self.lvalue_symbol(target)
+        self.emit(f"        SACL    {name}")
+
+    def builtin_call(self, expr: Call, func: str) -> None:
+        name = expr.name
+        expected = len(C25_BUILTINS[name])
+        if len(expr.args) != expected:
+            raise CompileError(f"{name} expects {expected} args, got {len(expr.args)}")
+        if name == "render_begin":
+            self.emit_render_begin()
+            return
+        if name == "render_end":
+            self.emit_render_end()
+            return
+        if name == "render_word":
+            if len(expr.args) != 1:
+                raise CompileError("render_word expects 1 argument")
+            self.emit_render_word(expr.args[0])
+            return
+        if name == "write_dspram":
+                if len(expr.args) != 2:
+                    raise CompileError("write_dspram(addr, value) espera 2 argumentos")
+
+                addr = expr.args[0]
+                value = expr.args[1]
+
+                self.gen_expr_to_acc(value)
+                value_tmp = self.temp()
+                self.emit(f"        SACL    {value_tmp}")
+                if isinstance(addr, Num):
+                    self.emit(f"        LAR     AR0, {addr.value:04X}h")
+                else:
+                    addr_tmp = self.temp()
+                    self.gen_expr_to_acc(addr)
+                    self.emit(f"        SACL    {addr_tmp}")
+                    self.emit(f"        LAR     AR0, {addr_tmp}")
+                self.emit(f"        LAC     {value_tmp}")
+                self.emit(f"        SACL    *")
+                return
+        if name == "read_dspram":
+            addr = expr.args[0]
+            if isinstance(addr, Num):
+                self.emit(f"        LAR     AR0, {addr.value:04X}h")
+            else:
+                addr_tmp = self.temp()
+                self.gen_expr_to_acc(addr)
+                self.emit(f"        SACL    {addr_tmp}")
+                self.emit(f"        LAR     AR0, {addr_tmp}")
+            self.emit("        LAC     *")
+            return
+        if name == "c25_mmr_read":
+            self.emit(f"    LAC {self.mmr_addr(expr.args[0])}")
+            return
+        if name == "c25_mmr_write":
+            temp = self.temp()
+            self.expr(expr.args[1], func)
+            self.emit(f"    SACL {temp}")
+            self.emit(f"    LACL {temp}")
+            self.emit(f"    SACL {self.mmr_addr(expr.args[0])}")
+            return
+        
+        ar = self.ar_index(expr.args[0])
+        reg = f"AR{ar}"
+        
+        if name == "c25_lar":
+            temp = self.temp()
+            self.expr(expr.args[1], func)
+            self.emit(f"    SACL {temp}")
+            self.emit(f"    LAR {reg}, {temp}")
+            self.emit("    LACK 0")
+        elif name == "c25_sar":
+            temp = self.temp()
+            self.emit(f"    SAR {reg}, {temp}")
+            self.emit(f"    LACL {temp}")
+        elif name == "c25_larp":
+            self.emit(f"    LARP {reg}")
+            self.emit("    LACK 0")
+        elif name == "c25_mar":
+            self.emit(f"    MAR *,{reg}")
+            self.emit("    LACK 0")
+        elif name == "c25_mar_inc":
+            self.emit(f"    MAR *+,{reg}")
+            self.emit("    LACK 0")
+        elif name == "c25_mar_dec":
+            self.emit(f"    MAR *-,{reg}")
+            self.emit("    LACK 0")
+
+    def shift_binary(self, op: str, left: str, right: str) -> None:
+        value = self.temp()
+        count = self.temp()
+        one = self.temp()
+        done = self.label("shift_done")
+        loop = self.label("shift_loop")
+        self.emit("    LACK 1")
+        self.emit(f"    SACL {one}")
+        self.emit(f"    LACL {left}")
+        self.emit(f"    SACL {value}")
+        self.emit(f"    LACL {right}")
+        self.emit(f"    SACL {count}")
+        self.emit(f"{loop}:")
+        self.emit(f"    LACL {count}")
+        self.emit(f"    BZ {done}")
+        if op == "<<":
+            two = self.temp()
+            self.emit("    LACK 2")
+            self.emit(f"    SACL {two}")
+            self.emit(f"    LACL {value}")
+            self.emit(f"    MPY {two}")
+            self.emit("    PAC")
+            self.emit(f"    SACL {value}")
+        else:
+            two = self.temp()
+            quotient = self.temp()
+            remainder = self.temp()
+            div_loop = self.label("shr_div2_loop")
+            div_done = self.label("shr_div2_done")
+            self.emit("    LACK 2")
+            self.emit(f"    SACL {two}")
+            self.emit(f"    LACL {value}")
+            self.emit(f"    SACL {remainder}")
+            self.emit("    LACK 0")
+            self.emit(f"    SACL {quotient}")
+            self.emit(f"{div_loop}:")
+            self.emit(f"    LACL {remainder}")
+            self.emit(f"    SUB {two}")
+            self.emit(f"    BLZ {div_done}")
+            self.emit(f"    SACL {remainder}")
+            self.emit(f"    LACL {quotient}")
+            self.emit(f"    ADD {one}")
+            self.emit(f"    SACL {quotient}")
+            self.emit(f"    B {div_loop}")
+            self.emit(f"{div_done}:")
+            self.emit(f"    LACL {quotient}")
+            self.emit(f"    SACL {value}")
+        self.emit(f"    LACL {count}")
+        self.emit(f"    SUB {one}")
+        self.emit(f"    SACL {count}")
+        self.emit(f"    B {loop}")
+        self.emit(f"{done}:")
+        self.emit(f"    LACL {value}")
+
+    def binary(self, expr: Binary, func: str) -> None:
+        left = self.temp()
+        right = self.temp()
+        self.expr(expr.left, func)
+        self.emit(f"    SACL {left}")
+        self.expr(expr.right, func)
+        self.emit(f"    SACL {right}")
+        if expr.op in {"+", "-"}:
+            self.emit(f"    LACL {left}")
+            self.emit(("    ADD " if expr.op == "+" else "    SUB ") + right)
+        elif expr.op == "*":
+            self.emit(f"    LACL {left}")
+            self.emit(f"    MPY {right}")
+            self.emit("    PAC")
+        elif expr.op in {"/", "%"}:
+            self.emit(f"    LACL {left}")
+            self.emit(f"    SACL __c25_dividend")
+            self.emit(f"    LACL {right}")
+            self.emit(f"    SACL __c25_divisor")
+            self.emit("    CALL __c25_divmod")
+            self.emit("    LACL " + ("__c25_quotient" if expr.op == "/" else "__c25_remainder"))
+            self.data_symbols.update({"__c25_dividend", "__c25_divisor", "__c25_quotient", "__c25_remainder"})
+        elif expr.op in {"&", "|", "^"}:
+            self.emit(f"    LACL {left}")
+            self.emit({"&": "    AND ", "|": "    OR ", "^": "    XOR "}[expr.op] + right)
+        elif expr.op in {"<<", ">>"}:
+            self.shift_binary(expr.op, left, right)
+        elif expr.op in {"&&", "||"}:
+            self.logical(expr.op, left, right)
+        elif expr.op in {"==", "!=", "<", "<=", ">", ">="}:
+            self.compare(expr.op, left, right)
+        else:
+            raise CompileError(f"unsupported operator {expr.op}")
+
+    def compare(self, op: str, left: str, right: str) -> None:
+        true = self.label("cmp_true")
+        done = self.label("cmp_done")
+        branch = {
+            "==": "BZ",
+            "!=": "BNZ",
+            "<": "BLZ",
+            "<=": "BLEZ",
+            ">": "BGZ",
+            ">=": "BGEZ",
+        }[op]
+        self.emit(f"    LACL {left}")
+        self.emit(f"    SUB {right}")
+        self.emit(f"    {branch} {true}")
+        self.emit("    LACK 0")
+        self.emit(f"    B {done}")
+        self.emit(f"{true}:")
+        self.emit("    LACK 1")
+        self.emit(f"{done}:")
+
+    def index_symbol(self, expr: Index, func=None) -> str:
+        if not isinstance(expr.index, Num):
+            raise CompileError("dynamic array index needs address generation")
+
+        idx = expr.index.value
+
+        if expr.name in self.globals:
+            if self.global_sizes.get(expr.name, 1) > 1:
+                return f"{expr.name}_{idx}"
+            return expr.name
+
+        if func is None:
+            return f"{expr.name}_{idx}"
+
+        return f"{self.func_name(func)}_{expr.name}_{idx}"
+
+    def logical(self, op: str, left: str, right: str) -> None:
+        true = self.label("logic_true")
+        false = self.label("logic_false")
+        done = self.label("logic_done")
+        if op == "&&":
+            self.emit(f"    LACL {left}")
+            self.emit(f"    BZ {false}")
+            self.emit(f"    LACL {right}")
+            self.emit(f"    BZ {false}")
+            self.emit(f"    B {true}")
+        else:
+            self.emit(f"    LACL {left}")
+            self.emit(f"    BNZ {true}")
+            self.emit(f"    LACL {right}")
+            self.emit(f"    BNZ {true}")
+            self.emit(f"    B {false}")
+        self.emit(f"{true}:")
+        self.emit("    LACK 1")
+        self.emit(f"    B {done}")
+        self.emit(f"{false}:")
+        self.emit("    LACK 0")
+        self.emit(f"{done}:")
+
+
+def compile_source(source: str) -> str:
+    tokens = tokenize(source) 
+    print("TOKENS:")
+    for t in tokens[:80]:
+        print(t.kind, t.value)
+    return CodeGen().compile(Parser(tokenize(source)).parse())
+
+
+def object_from_asm(name: str, asm: str) -> dict[str, object]:
+    return {"format": "c25cc-obj-v1", "name": name, "asm": asm}
+
+
+ASM_RE = re.compile(r"^\s*(?:(?P<label>[A-Za-z_][A-Za-z0-9_]*):)?\s*(?P<body>.*)$")
+
+
+SINGLE_WORD_OPS = {
+    "ABS": 0xCE1B,
+    "APAC": 0xCE15,
+    "BACC": 0xCE25,
+    "CALA": 0xCE24,
+    "CMPL": 0xCE27,
+    "CNFD": 0xCE04,
+    "CNFP": 0xCE05,
+    "DINT": 0xCE01,
+    "EINT": 0xCE00,
+    "IDLE": 0xCE1F,
+    "NEG": 0xCE23,
+    "NOP": 0xAA00,
+    "PAC": 0xCE14,
+    "POP": 0xCE1D,
+    "PUSH": 0xCE1C,
+    "RC": 0xCE30,
+    "RET": 0xCE26,
+    "RFSM": 0xCE36,
+    "RHM": 0xCE38,
+    "ROL": 0xCE34,
+    "ROR": 0xCE35,
+    "ROVM": 0xCE02,
+    "RSXM": 0xCE06,
+    "RTC": 0xCE32,
+    "RTXM": 0xCE20,
+    "RXF": 0xCE0C,
+    "SC": 0xCE31,
+    "SFL": 0xCE18,
+    "SFR": 0xCE19,
+    "SFSM": 0xCE37,
+    "SHM": 0xCE39,
+    "SOVM": 0xCE03,
+    "SPAC": 0xCE16,
+    "SSXM": 0xCE07,
+    "STC": 0xCE33,
+    "STXM": 0xCE21,
+    "SXF": 0xCE0D,
+    "TRAP": 0xCE0F,
+    "ZAC": 0xE500,
+}
+
+IMM8_OPS = {
+    "ADDK": 0xCC00,
+    "LACK": 0xCA00,
+    "LDPK": 0xC800,
+    "RPTK": 0xCE00,
+    "SUBK": 0xCD00,
+}
+
+LONG_IMM_OPS = {
+    "LRLK": 0xD000,
+    "LALK": 0xD001,
+    "ADLK": 0xD002,
+    "SBLK": 0xD003,
+    "ANDK": 0xD004,
+    "ORK": 0xD005,
+    "XORK": 0xD006,
+}
+
+SHIFTED_DIRECT_OPS = {
+    "ADD": 0x0000,
+    "SUB": 0x1000,
+    "LAC": 0x2000,
+    "LACL": 0x2000,
+}
+
+DIRECT_OPS = {
+    "ADDC": 0x4300,
+    "ADDH": 0x4800,
+    "ADDS": 0x4900,
+    "ADDT": 0x4A00,
+    "AND": 0x4E00,
+    "BITT": 0x5700,
+    "DMOV": 0x5600,
+    "LACT": 0x4200,
+    "LDP": 0x5200,
+    "LPH": 0x5300,
+    "LST": 0x5000,
+    "LST1": 0x5100,
+    "LT": 0x3C00,
+    "LTA": 0x3D00,
+    "LTD": 0x3F00,
+    "LTP": 0x3E00,
+    "LTS": 0x5B00,
+    "MPY": 0x3800,
+    "MPYA": 0x3A00,
+    "MPYS": 0x3B00,
+    "OR": 0x4D00,
+    "POPD": 0x7A00,
+    "PSHD": 0x5400,
+    "RPT": 0x4B00,
+    "SACL": 0x6000,
+    "SACH": 0x6800,
+    "SPH": 0x7D00,
+    "SPL": 0x7C00,
+    "SQRA": 0x3900,
+    "SQRS": 0x5A00,
+    "SST": 0x7800,
+    "SST1": 0x7900,
+    "SUBB": 0x4F00,
+    "SUBC": 0x4700,
+    "SUBH": 0x4400,
+    "SUBS": 0x4500,
+    "SUBT": 0x4600,
+    "TBLR": 0x5800,
+    "TBLW": 0x5900,
+    "XOR": 0x4C00,
+    "ZALH": 0x4000,
+    "ZALR": 0x7B00,
+    "ZALS": 0x4100,
+}
+
+
+class C25Assembler:
+    def __init__(self, asm: str, data_base: int = 0):
+        self.asm = asm
+        self.data_base = data_base
+        self.text: list[tuple[str, list[str]]] = []
+        self.data_words: dict[str, int] = {}
+        self.labels: dict[str, int] = {}
+        self.data_labels: dict[str, int] = {}
+        self.auto_data_words: list[str] = []
+
+    def assemble(self) -> tuple[list[int], dict[str, int]]:
+        self.parse()
+        pc = 0
+        for label, parts in self.text:
+            if label:
+                self.labels[label] = pc
+            pc += self.width(parts)
+        words: list[int] = []
+        for _, parts in self.text:
+            words.extend(self.encode(parts))
+        symbols = dict(self.data_labels)
+        symbols.update(self.labels)
+        return words, symbols
+
+    def parse(self) -> None:
+        section = "text"
+        struct_prefix: str | None = None
+        data_addr = self.data_base
+        for raw in self.asm.splitlines():
+            line = raw.split(";", 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith("."):
+                directive = line.lower()
+                if directive == ".endstruct":
+                    if struct_prefix is None:
+                        raise CompileError(f".endstruct without .struct: {raw}")
+                    struct_prefix = None
+                    continue
+                if struct_prefix is not None:
+                    raise CompileError(f"unsupported struct data directive: {raw}")
+                section = "data" if directive == ".data" else "text" if directive == ".text" else section
+                continue
+            match = ASM_RE.match(line)
+            if not match:
+                raise CompileError(f"cannot parse assembly line: {raw}")
+            label = match.group("label") or ""
+            body = match.group("body").strip()
+            if section == "data":
+                body_l = body.lower()
+                if body_l == ".struct":
+                    if struct_prefix is not None:
+                        raise CompileError(f"nested struct data is not supported: {raw}")
+                    if not label:
+                        raise CompileError(f"struct data needs a label: {raw}")
+                    self.data_labels[label] = data_addr
+                    struct_prefix = label
+                    continue
+                if not label or not body_l.startswith(".word"):
+                    raise CompileError(f"unsupported data line: {raw}")
+                value = int(body.split(None, 1)[1], 0) & 0xFFFF
+                data_label = f"{struct_prefix}_{label}" if struct_prefix else label
+                if data_label in self.data_labels:
+                    raise CompileError(f"duplicate data symbol {data_label}")
+                self.data_labels[data_label] = data_addr
+                self.data_words[data_label] = value
+                data_addr += 1
+            elif body:
+                parts = self.parts(body)
+                if len(parts) >= 3 and parts[0].upper() == "LAR" and self.is_immediate(parts[2]):
+                    scratch = f"__lar_imm_tmp_{len(self.auto_data_words)}"
+                    self.auto_data_words.append(scratch)
+                    parts.append(scratch)
+                self.text.append((label, parts))
+            elif label:
+                self.text.append((label, []))
+        for name in self.auto_data_words:
+            if name in self.data_labels:
+                raise CompileError(f"auto data symbol collision: {name}")
+            self.data_labels[name] = data_addr
+            self.data_words[name] = 0
+            data_addr += 1
+        if struct_prefix is not None:
+            raise CompileError(f".struct {struct_prefix} missing .endstruct")
+
+    def parts(self, body: str) -> list[str]:
+        return [part.strip() for part in re.split(r"[\s,]+", body) if part.strip()]
+
+    def width(self, parts: list[str]) -> int:
+        if not parts:
+            return 0
+        op = parts[0].upper()
+        if op in BRANCH_OPS or op == "CALL":
+            return 2
+        if op in LONG_IMM_OPS:
+            return 2
+        if op in SINGLE_WORD_OPS or op in IMM8_OPS:
+            return 1
+        if op in SHIFTED_DIRECT_OPS or op in DIRECT_OPS:
+            if parts[1].startswith("*"):
+                return 1
+            return 2 if self.data_page(parts[1]) != 0 else 1
+        if op in {"LAR", "SAR"}:
+            if op == "LAR" and len(parts) >= 4:
+                return len([0xD001, self.value(parts[2]) & 0xFFFF]) + len(self.direct(0x6000, parts[3])) + len(self.direct(0x3000 | (self.ar(parts[1]) << 8), parts[3]))
+            return 2 if self.data_page(parts[2]) != 0 else 1
+        if op == "LARK":
+            return 1
+        return 1
+
+    def encode(self, parts: list[str]) -> list[int]:
+        if not parts:
+            return []
+        op = parts[0].upper()
+        if op in SINGLE_WORD_OPS:
+            return [SINGLE_WORD_OPS[op]]
+        if op in IMM8_OPS:
+            return [IMM8_OPS[op] | (self.imm(parts[1]) & 0xFF)]
+        if op in LONG_IMM_OPS:
+            if op == "LRLK":
+                if len(parts) < 3:
+                    raise CompileError("LRLK syntax: LRLK ARn, value")
+                return [LONG_IMM_OPS[op] | (self.ar(parts[1]) << 8), self.value(parts[2]) & 0xFFFF]
+            shift = self.imm(parts[2]) & 0xF if len(parts) >= 3 else 0
+            return [LONG_IMM_OPS[op] | (shift << 8), self.value(parts[1]) & 0xFFFF]
+        if op == "IN":
+            return [0xC000 | (self.port(parts[1]) << 8)]
+        if op == "OUT":
+            port = self.port(parts[1] if len(parts) == 2 else parts[2])
+            if len(parts) == 2:
+                return [0xE000 | (port << 8)]
+            if len(parts) == 3 and parts[1].startswith("*"):
+                return [0xE000 | (port << 8) | self.indirect_mode(parts[1].upper())]
+            raise CompileError("OUT syntax: OUT port or OUT *, port")
+        if op in SHIFTED_DIRECT_OPS:
+            shift = 0
+            next_ar = None
+            if len(parts) >= 3:
+                if parts[2].upper() in C25_REGS:
+                    next_ar = parts[2]
+                else:
+                    shift = self.imm(parts[2]) & 0xF
+                    next_ar = parts[3] if len(parts) >= 4 else None
+            return self.direct(SHIFTED_DIRECT_OPS[op] | (shift << 8), parts[1], next_ar)
+        if op in DIRECT_OPS and op not in {"SACL", "SACH"}:
+            next_ar = parts[2] if len(parts) >= 3 else None
+            return self.direct(DIRECT_OPS[op], parts[1], next_ar)
+        if op == "LARK":
+            if len(parts) != 3:
+                raise CompileError("LARK syntax: LARK ARn, value")
+            return [0xE000 | (self.ar(parts[1]) << 8) | (self.imm(parts[2]) & 0xFF)]
+        if op == "LAR":
+            if len(parts) >= 4:
+                scratch = parts[3]
+                return [
+                    0xD001,
+                    self.value(parts[2]) & 0xFFFF,
+                    *self.direct(0x6000, scratch),
+                    *self.direct(0x3000 | (self.ar(parts[1]) << 8), scratch),
+                ]
+            return self.direct(0x3000 | (self.ar(parts[1]) << 8), parts[2])
+        if op == "SAR":
+            return self.direct(0x7000 | (self.ar(parts[1]) << 8), parts[2])
+        if op == "SACH":
+            if len(parts) == 2:
+                return self.direct(0x6800, parts[1])
+            if len(parts) == 3:
+                s = self.imm(parts[2]) & 0x7
+                return self.direct(0x6800 | (s << 8), parts[1])
+            raise ValueError("SACH syntax: SACH addr or SACH addr, shift")
+        if op == "SACL":
+            if len(parts) == 2:
+                return self.direct(0x6000, parts[1])
+            if len(parts) == 3:
+                s = self.imm(parts[2]) & 0x7
+                return self.direct(0x6000 | (s << 8), parts[1])
+            raise ValueError("SACL syntax: SACL addr or SACL addr, shift")
+        if op == "LARP":
+            return [0xCE40 | self.ar(parts[1])]
+        if op == "MAR":
+            mode = parts[1].upper()
+            next_ar = self.ar(parts[2]) if len(parts) >= 3 else None
+            return [0x5500 | self.indirect_mode(mode, next_ar)]
+        if op in BRANCH_OPS:
+            return [BRANCH_OPS[op], self.program_addr(parts[1])]
+        if op == "CALL":
+            return [0xFD80, self.program_addr(parts[1])]
+        raise CompileError(f"binary backend does not support instruction {op}")
+
+    def indirect_mode(self, mode: str, next_ar: int | None = None) -> int:
+        modes = {
+            "*":     0x80,
+            "*-":    0x90,
+            "*+":    0xA0,
+            "*BR0-": 0xC0,
+            "*0-":   0xD0,
+            "*0+":   0xE0,
+            "*BR0+": 0xF0,
+        }
+
+        if mode not in modes:
+            raise CompileError(f"unsupported indirect mode {mode}")
+
+        value = modes[mode]
+
+        if next_ar is not None:
+            value |= 0x08 | (next_ar & 0x7)
+
+        return value
+    
+    def direct(self, base: int, sym: str, next_ar: str | None = None) -> list[int]:
+        if sym.startswith("*"):
+            next_ar_num = self.ar(next_ar) if next_ar is not None else None
+            return [base | self.indirect_mode(sym.upper(), next_ar_num)]
+        addr = self.value(sym)
+        words: list[int] = []
+        page = addr >> 7
+        if page:
+            words.append(0xC800 | page)
+        words.append(base | (addr & 0x7F))
+        return words
+
+    def data_page(self, sym: str) -> int:
+        return self.value(sym) >> 7
+
+    def data_addr(self, sym: str) -> int:
+        if sym not in self.data_labels:
+            raise CompileError(f"unknown data symbol {sym}")
+        return self.data_labels[sym]
+
+    def program_addr(self, sym: str) -> int:
+        if sym not in self.labels:
+            raise CompileError(f"unknown program label {sym}")
+        return self.labels[sym] & 0xFFFF
+
+    def imm(self, value: str) -> int:
+        text = value.strip()
+        if re.fullmatch(r"[0-9A-Fa-f]+[Hh]", text):
+            return int(text[:-1], 16)
+        return int(text, 0)
+
+    def is_immediate(self, value: str) -> bool:
+        try:
+            self.imm(value)
+            return True
+        except ValueError:
+            return False
+
+    def value(self, value: str) -> int:
+        if value in self.data_labels:
+            return self.data_addr(value)
+        return self.imm(value)
+
+    def ar(self, value: str) -> int:
+        reg = value.upper()
+        if reg not in C25_REGS:
+            raise CompileError(f"expected AR0..AR7, got {value}")
+        return C25_REGS[reg]
+
+    def port(self, value: str) -> int:
+        port = value.upper()
+        if port in C25_PORTS:
+            return C25_PORTS[port]
+        return self.imm(value) & 0xF
+
+
+BRANCH_OPS = {
+    "B": 0xFF80,
+    "BANZ": 0xFB80,
+    "BBNZ": 0xF980,
+    "BBZ": 0xF880,
+    "BC": 0x5E80,
+    "BGEZ": 0xF480,
+    "BGZ": 0xF180,
+    "BIOZ": 0xFA80,
+    "BLEZ": 0xF280,
+    "BLZ": 0xF380,
+    "BNC": 0x5F80,
+    "BNV": 0xF780,
+    "BNZ": 0xF580,
+    "BV": 0xF080,
+    "BZ": 0xF680,
+}
+
+
+def words_to_bytes(words: list[int], endian: str) -> bytes:
+    byteorder = "little" if endian == "little" else "big"
+    return b"".join((word & 0xFFFF).to_bytes(2, byteorder) for word in words)
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(description="Compile a practical C subset to TMS320C25 assembly, object, or binary.")
+    ap.add_argument("input", type=Path, help="input .c file")
+    ap.add_argument("-o", "--output", type=Path, help="output assembly file")
+    ap.add_argument("--emit", choices=("asm", "obj", "bin"), help="output kind; defaults from extension")
+    ap.add_argument("--endian", choices=("big", "little"), default="big", help="16-bit word byte order for --emit bin")
+    ap.add_argument("--data-base", type=lambda s: int(s, 0), default=0, help="first data-memory address for variables")
+    ap.add_argument("--map", type=Path, help="write symbol map for binary output")
+    args = ap.parse_args(argv)
+    try:
+        asm = compile_source(args.input.read_text(encoding="utf-8"))
+        if args.emit:
+            emit = args.emit
+        elif args.output and args.output.suffix.lower() == ".bin":
+            emit = "bin"
+        elif args.output and args.output.suffix.lower() == ".obj":
+            emit = "obj"
+        else:
+            emit = "asm"
+        if emit == "obj":
+            obj = json.dumps(object_from_asm(args.input.stem, asm), indent=2)
+            if args.output:
+                args.output.write_text(obj + "\n", encoding="utf-8")
+            else:
+                print(obj)
+            return 0
+        if emit == "bin":
+            assembler = C25Assembler(asm, args.data_base)
+            words, symbols = assembler.assemble()
+            output = words_to_bytes(words, args.endian)
+            if args.map:
+                map_lines = [
+                    *(f"P:{name} 0x{addr:04X}" for name, addr in sorted(assembler.labels.items())),
+                    *(f"D:{name} 0x{addr:04X}" for name, addr in sorted(assembler.data_labels.items())),
+                ]
+                args.map.write_text(
+                    "\n".join(map_lines) + "\n",
+                    encoding="utf-8",
+                )
+            if args.output:
+                args.output.write_bytes(output)
+            else:
+                sys.stdout.buffer.write(output)
+            return 0
+    except CompileError as exc:
+        print(f"c25cc: error: {exc}", file=sys.stderr)
+        return 1
+    if args.output:
+        args.output.write_text(asm, encoding="utf-8")
+    else:
+        print(asm, end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

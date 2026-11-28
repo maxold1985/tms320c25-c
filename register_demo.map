@@ -1,0 +1,4 @@
+P:main 0x0000
+D:__tmp_1 0x0001
+D:__tmp_2 0x0002
+D:saved_ar0 0x0000

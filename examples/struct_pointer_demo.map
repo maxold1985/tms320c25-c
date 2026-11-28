@@ -1,0 +1,11 @@
+P:main 0x0000
+D:__tmp_1 0x0004
+D:__tmp_2 0x0005
+D:main_local_x 0x0006
+D:main_local_y 0x0007
+D:main_local_z 0x0008
+D:main_write_target 0x0009
+D:point_x 0x0000
+D:point_y 0x0001
+D:point_z 0x0002
+D:result 0x0003

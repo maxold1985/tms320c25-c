@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Link c25cc assembly/object modules into a raw TMS320C25 binary."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+from c25cc import C25Assembler, CompileError, words_to_bytes
+
+
+LOCAL_PREFIXES = (
+    "__tmp_",
+    "cmp_",
+    "logic_",
+    "else_",
+    "endif_",
+    "while_",
+    "endwhile_",
+    "for_",
+    "endfor_",
+    "do_",
+    "enddo_",
+    "not_",
+)
+
+
+def load_module(path: Path, index: int) -> str:
+    text = path.read_text(encoding="utf-8")
+    if path.suffix.lower() == ".obj":
+        data = json.loads(text)
+        if data.get("format") != "c25cc-obj-v1":
+            raise CompileError(f"{path}: unsupported object format")
+        text = str(data["asm"])
+    return namespace_locals(text, f"m{index}")
+
+
+def namespace_locals(asm: str, prefix: str) -> str:
+    names: set[str] = set()
+    for line in asm.splitlines():
+        match = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*):", line)
+        if match and match.group(1).startswith(LOCAL_PREFIXES):
+            names.add(match.group(1))
+    for line in asm.splitlines():
+        for name in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", line):
+            if name.startswith(LOCAL_PREFIXES):
+                names.add(name)
+    result = asm
+    for name in sorted(names, key=len, reverse=True):
+        result = re.sub(rf"\b{re.escape(name)}\b", f"{prefix}_{name}", result)
+    return result
+
+
+def combine(modules: list[str]) -> str:
+    text_parts: list[str] = [".text"]
+    data_parts: list[str] = [".data"]
+    for module in modules:
+        section = "text"
+        for raw in module.splitlines():
+            line = raw.rstrip()
+            stripped = line.strip()
+            if not stripped or stripped.startswith(";"):
+                continue
+            if stripped == ".text":
+                section = "text"
+                continue
+            if stripped == ".data":
+                section = "data"
+                continue
+            (text_parts if section == "text" else data_parts).append(line)
+    return "\n".join([*text_parts, "", *data_parts, ""]) + "\n"
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(description="Link c25cc .asm/.obj modules into a raw TMS320C25 binary.")
+    ap.add_argument("inputs", nargs="+", type=Path)
+    ap.add_argument("-o", "--output", type=Path, required=True)
+    ap.add_argument("--map", type=Path)
+    ap.add_argument("--endian", choices=("big", "little"), default="big")
+    ap.add_argument("--data-base", type=lambda s: int(s, 0), default=0)
+    args = ap.parse_args(argv)
+    try:
+        asm = combine([load_module(path, i) for i, path in enumerate(args.inputs)])
+        assembler = C25Assembler(asm, args.data_base)
+        words, _ = assembler.assemble()
+    except (CompileError, json.JSONDecodeError) as exc:
+        print(f"c25ld: error: {exc}", file=sys.stderr)
+        return 1
+    args.output.write_bytes(words_to_bytes(words, args.endian))
+    if args.map:
+        lines = [
+            *(f"P:{name} 0x{addr:04X}" for name, addr in sorted(assembler.labels.items())),
+            *(f"D:{name} 0x{addr:04X}" for name, addr in sorted(assembler.data_labels.items())),
+        ]
+        args.map.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
