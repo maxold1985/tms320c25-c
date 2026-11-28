@@ -38,7 +38,7 @@ class SSATests(unittest.TestCase):
 
     def test_integration(self):
         src = """
-            int f(int a) { return a+3; }
+            int f(int a) { return 3+a; }
             int main() {
                 int i=0;
                 int n=0;
