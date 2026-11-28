@@ -157,7 +157,7 @@ next free stack word, AR2 is the frame base, AR0 and AR3 are address scratch.
 Arguments occupy the first frame words, then locals and temporaries. The
 saved caller frame pointer precedes the frame, and the software return
 address follows its locals. CALL/POP and PUSH/RET transfer return addresses
-between the hardware and software stacks. The software stack has 256 words;
+between the hardware and software stacks. The software stack defaults to 256 words (512 with --with-softfloat); --stack-words configures its capacity, while individual frames remain limited to 256 words including ABI overhead;
 call sites check capacity and branch to __abi_stack_overflow on exhaustion.
 The overflow handler disables interrupts and loops. Choose a writable,
 non-MMIO data-memory region appropriate for your board; 0x1000 is an example,
@@ -260,7 +260,7 @@ strcmp, strcpy, strncpy, strcat, strchr, memcpy, memmove, memset and memcmp.
 Sizes are measured in 16-bit addressable C bytes. Memory bounds remain the
 caller's responsibility. limits.h now reflects CHAR_BIT=16; stdint.h provides
 32-bit integer aliases. No hosted file I/O, heap allocator, interrupts,
-IEEE-754 software float or complete System 21 board initialization is supplied.
+native C float syntax or complete System 21 board initialization is supplied.
 
 ## Experimental Namco System 21 C67 master profile
 
@@ -307,3 +307,38 @@ References:
 - https://github.com/mamedev/mame/blob/master/src/mame/namco/namcos21_3d.cpp
 - https://docs.mamedev.org/debugger/memory.html
 - https://docs.mamedev.org/debugger/general.html
+
+## Software binary32 API
+
+```c
+#include <c25softfloat.h>
+volatile sf32_t result;
+
+int main(void) {
+    result = sf32_mul(0x3fc00000UL, 0x40000000UL); /* 1.5 * 2.0 = 3.0 */
+    return 0;
+}
+```
+
+```sh
+python c25system21.py main.c --program-base 0x8000 --data-base 0x9000 --with-softfloat -o build/c67
+```
+
+The explicit sf32_t type stores IEEE binary32 bit patterns in an unsigned
+32-bit long. The library provides add, subtract, multiply, divide, signed
+32-bit conversions and comparison (-1/0/+1, or 2 for unordered). It uses
+round-to-nearest ties-to-even, canonical quiet NaNs, infinities, signed
+zeros and gradual underflow. Conversion to integer truncates toward zero,
+saturates on overflow and maps NaN to zero (a defined library policy).
+No native C float declarations, floating literals, automatic conversions,
+exception flags, alternate rounding modes, or full IEEE conformance claim.
+The arithmetic tests execute generated wordcode in the focused interpreter.
+
+The driver enables a 512-word stack with --with-softfloat by default.
+The C67 optimized profile prunes functions unreachable from main to reduce
+program RAM consumption. --gc-functions selects this optimization in
+closed C binary builds with --stack-frames; it cannot be used for externally
+called routines, inline assembly or separately linked modules. --no-opt
+disables pruning in the profile. Image size is still checked, so a larger
+application may not fit the 16K-word C67 master program window. The
+generated images still require external loading and MAME/hardware testing.
