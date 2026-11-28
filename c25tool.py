@@ -85,7 +85,7 @@ def mixed_modules(args: argparse.Namespace, pp: Preprocessor) -> tuple[list[str]
             raise CompileError("--with-softfloat requires C inputs and --stack-frames")
         c_sources.append(pp.preprocess_file(DEFAULT_SOFTFLOAT))
     if c_sources:
-        modules.insert(0, compile_source("\n".join(c_sources), stack_frames=args.stack_frames, optimize=args.optimize, stack_words=args.stack_words or (512 if args.with_softfloat else 256), gc_functions=args.gc_functions))
+        modules.insert(0, compile_source("\n".join(c_sources), stack_frames=args.stack_frames, optimize=args.optimize, stack_words=args.stack_words if args.stack_words is not None else (512 if args.with_softfloat else None), gc_functions=args.gc_functions))
     if args.startup:
         modules.insert(0, DEFAULT_STARTUP.read_text(encoding="utf-8"))
 
