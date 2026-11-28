@@ -1,0 +1,83 @@
+"""Build a freestanding master-C67 homebrew image for Namco System 21.
+No ROM injection, reset-vector patch, or original firmware loader is provided.
+"""
+from __future__ import annotations
+import argparse
+import json
+from pathlib import Path
+import sys
+import tempfile
+from c25cc import CompileError
+from c25tool import main as tool_main
+
+ROOT = Path(__file__).resolve().parent
+PROGRAM_FIRST, PROGRAM_LAST = 0x8000, 0xbfff
+DATA_FIRST, DATA_LAST = 0x8000, 0xffff
+
+
+def validate_region(base, size_bytes, first, last, name):
+    if size_bytes % 2:
+        raise CompileError(f"{name} must contain whole 16-bit words")
+    words = size_bytes // 2
+    if not first <= base <= last or words > last - base + 1:
+        raise CompileError(f"{name} does not fit mapped C67 master range")
+    return words
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("inputs", nargs="+", type=Path)
+    ap.add_argument("--program-base", required=True, type=lambda x: int(x, 0))
+    ap.add_argument("--data-base", required=True, type=lambda x: int(x, 0))
+    ap.add_argument("-o", "--output-dir", required=True, type=Path)
+    ap.add_argument("-I", action="append", default=[])
+    ap.add_argument("--with-sdk", action="store_true")
+    ap.add_argument("--with-string", action="store_true")
+    ap.add_argument("--with-fixed", action="store_true")
+    ap.add_argument("--no-opt", action="store_true")
+    args = ap.parse_args(argv)
+    try:
+        validate_region(args.program_base, 0, PROGRAM_FIRST, PROGRAM_LAST, "program")
+        validate_region(args.data_base, 0, DATA_FIRST, DATA_LAST, "data")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            program, data, mapping = root/"program.bin", root/"data.bin", root/"program.map"
+            cmd = [str(p.resolve()) for p in args.inputs]
+            if args.with_sdk:
+                cmd.append(str(ROOT/"libc"/"system21_c67.c"))
+            if args.with_fixed:
+                cmd.append(str(ROOT/"libc"/"c25fixed.c"))
+            cmd += ["--stack-frames", "--startup", "--no-libc", "--program-base",
+                    hex(args.program_base), "--data-base", hex(args.data_base),
+                    "-o", str(program), "--data-image", str(data), "--map", str(mapping)]
+            if args.with_string:
+                cmd.append("--with-string")
+            if not args.no_opt:
+                cmd.append("-O")
+            for directory in args.I:
+                cmd += ["-I", directory]
+            if tool_main(cmd):
+                return 1
+            pwords = validate_region(args.program_base, program.stat().st_size,
+                                     PROGRAM_FIRST, PROGRAM_LAST, "program")
+            dwords = validate_region(args.data_base, data.stat().st_size,
+                                     DATA_FIRST, DATA_LAST, "data")
+            if f"P:_start 0x{args.program_base:04X}" not in mapping.read_text():
+                raise CompileError("startup entry is not at program base")
+            manifest = {"profile": "namco-system21-c67-master", "word_bits": 16,
+                        "byte_order": "big", "entry": args.program_base,
+                        "program": {"file": "program.bin", "base": args.program_base, "words": pwords},
+                        "data": {"file": "data.bin", "base": args.data_base, "words": dwords},
+                        "requires_external_loader": True, "mame_execution_validated": False}
+            args.output_dir.mkdir(parents=True, exist_ok=True)
+            for f in (program, data, mapping):
+                (args.output_dir/f.name).write_bytes(f.read_bytes())
+            (args.output_dir/"manifest.json").write_text(json.dumps(manifest, indent=2)+"\n")
+        return 0
+    except (CompileError, OSError, ValueError) as exc:
+        print(f"c25system21: error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
