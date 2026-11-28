@@ -43,6 +43,8 @@ def load_obj_module(path: Path) -> str:
 
 def mixed_modules(args: argparse.Namespace, pp: Preprocessor) -> tuple[list[str], str]:
     c_sources: list[str] = []
+    if args.stack_frames and any(path.suffix.lower() != ".c" for path in args.inputs):
+        raise CompileError("--stack-frames currently supports only C inputs")
     modules: list[str] = []
     preprocessed_parts: list[str] = []
     has_c = False
@@ -72,7 +74,7 @@ def mixed_modules(args: argparse.Namespace, pp: Preprocessor) -> tuple[list[str]
         preprocessed_parts.append(f"; begin preprocessed C: {DEFAULT_LIBC}\n{libc_source}\n; end preprocessed C: {DEFAULT_LIBC}\n")
 
     if c_sources:
-        modules.insert(0, compile_source("\n".join(c_sources)))
+        modules.insert(0, compile_source("\n".join(c_sources), stack_frames=args.stack_frames))
 
     return modules, "\n".join(preprocessed_parts)
 
@@ -85,8 +87,10 @@ def main(argv: list[str]) -> int:
     ap.add_argument("-o", "--output", type=Path, required=True)
     ap.add_argument("--emit", choices=("i", "asm", "obj", "bin"), default="bin")
     ap.add_argument("--map", type=Path)
+    ap.add_argument("--data-image", type=Path, help="write initialized data RAM words")
     ap.add_argument("--endian", choices=("big", "little"), default="big")
     ap.add_argument("--data-base", type=lambda s: int(s, 0), default=0, help="first data-memory address for variables")
+    ap.add_argument("--stack-frames", action="store_true", help="experimental stack ABI")
     ap.add_argument("--no-libc", action="store_true", help="do not link the bundled libc source")
     args = ap.parse_args(argv)
     defines: dict[str, str] = {}
@@ -95,6 +99,8 @@ def main(argv: list[str]) -> int:
         defines[name] = value or "1"
     include_dirs = [Path(p) for p in args.includes] + [DEFAULT_INCLUDE]
     try:
+        if args.data_image and args.emit != "bin":
+            raise CompileError("--data-image requires binary output")
         pp = Preprocessor(include_dirs, defines)
         modules, preprocessed = mixed_modules(args, pp)
         if args.emit == "i":
@@ -110,6 +116,8 @@ def main(argv: list[str]) -> int:
         assembler = C25Assembler(asm, args.data_base)
         words, _ = assembler.assemble()
         args.output.write_bytes(words_to_bytes(words, args.endian))
+        if args.data_image:
+            args.data_image.write_bytes(words_to_bytes(assembler.data_image(), args.endian))
         if args.map:
             lines = [
                 *(f"P:{name} 0x{addr:04X}" for name, addr in sorted(assembler.labels.items())),
