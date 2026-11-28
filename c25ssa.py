@@ -10,7 +10,7 @@ from c25alloc import BRANCH, STOP, MEMORY, WRITES, TEMP, analyze
 def build_ssa(lines, candidates, frame_calls):
     candidates = set(candidates)
     if not lines:
-        return {"blocks": [], "values": {}, "replacements": {}}
+        return {"blocks": [], "loops": [], "values": {}, "replacements": {}}
     _, pinned, _, _, _ = analyze(lines, candidates, frame_calls)
     variables = candidates - pinned
     parts = [re.split(r"[\s,]+", line.strip().split(";", 1)[0].strip()) for line in lines]
@@ -176,7 +176,35 @@ def build_ssa(lines, candidates, frame_calls):
             val = lattice.get(next(iter(rec["uses"].values())))
             if val is not None and 0 <= val <= 255:
                 replacements[i] = f"    LACK {val}"
-    return {"blocks":[{"id":b,"lines":blocks[b],"predecessors":sorted(pred[b]),
+    # A natural loop is induced by an edge whose target dominates its source.
+    # Multiple latches targeting one header are merged.
+    natural = {}
+    for latch in sorted(reachable):
+        for header in sorted(succ[latch] & dom[latch]):
+            members = {header, latch}
+            todo = [] if header == latch else [latch]
+            while todo:
+                node = todo.pop()
+                for parent in pred[node]:
+                    if parent not in members:
+                        members.add(parent)
+                        if parent != header:
+                            todo.append(parent)
+            entry = natural.setdefault(header, {"members":set(), "latches":set()})
+            entry["members"].update(members)
+            entry["latches"].add(latch)
+    loops = []
+    for header, loop in sorted(natural.items()):
+        members = loop["members"]
+        outside = pred[header] - members
+        preheader = next(iter(outside)) if len(outside)==1 else None
+        if preheader is not None and succ[preheader] != {header}:
+            preheader = None
+        loops.append({"header":header, "members":sorted(members),
+                      "latches":sorted(loop["latches"]),
+                      "preheader":preheader,
+                      "exits":[[b,t] for b in sorted(members) for t in sorted(succ[b]-members)]})
+    return {"loops":loops,"blocks":[{"id":b,"lines":blocks[b],"predecessors":sorted(pred[b]),
                        "successors":sorted(succ[b]),"dominators":sorted(dom[b]),
                        "idom":idom[b],"frontier":sorted(frontier[b]),
                        "phis":phis[b]} for b in sorted(reachable)],
