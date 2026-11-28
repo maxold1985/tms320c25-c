@@ -15,7 +15,8 @@ It lives outside `src` and does not depend on the rest of the repository.
 
 ## Supported C subset
 
-- `int` globals and local variables
+- `int`, `signed`, `char`, `signed char`, `short` and `signed short` globals and locals (one 16-bit addressable word each); `sizeof` returns target words
+- single character constants with common C escapes, octal and hexadecimal escapes
 - global/local arrays with constant and runtime indexes, such as `table[i]`
 - 16-bit integer literals, decimal or hexadecimal
 - arithmetic: `+`, `-`, `*`, `/`, `%`
@@ -143,7 +144,7 @@ resolves program labels, allocates data symbols from `--data-base`, and injects
 ## Current ANSI C Gaps
 
 The toolchain now has the requested layers, but it is not a certified complete
-ANSI C compiler. Missing areas include `char`/`long`/`float`, unions/enums,
+ANSI C compiler. Missing areas include full unsigned arithmetic, `long`/`float`, unions/enums,
 string literals, function-like macros, a production-ready stack ABI, full C pointer semantics, relocatable object records, and most of the
 hosted ANSI C library.
 
