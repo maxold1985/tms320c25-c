@@ -74,7 +74,7 @@ def mixed_modules(args: argparse.Namespace, pp: Preprocessor) -> tuple[list[str]
         preprocessed_parts.append(f"; begin preprocessed C: {DEFAULT_LIBC}\n{libc_source}\n; end preprocessed C: {DEFAULT_LIBC}\n")
 
     if c_sources:
-        modules.insert(0, compile_source("\n".join(c_sources), stack_frames=args.stack_frames))
+        modules.insert(0, compile_source("\n".join(c_sources), stack_frames=args.stack_frames, optimize=args.optimize))
 
     return modules, "\n".join(preprocessed_parts)
 
@@ -85,11 +85,14 @@ def main(argv: list[str]) -> int:
     ap.add_argument("-I", dest="includes", action="append", default=[])
     ap.add_argument("-D", dest="defines", action="append", default=[])
     ap.add_argument("-o", "--output", type=Path, required=True)
-    ap.add_argument("--emit", choices=("i", "asm", "obj", "bin"), default="bin")
+    ap.add_argument("--emit", choices=("i", "asm", "obj", "bin", "ir"), default="bin")
     ap.add_argument("--map", type=Path)
     ap.add_argument("--data-image", type=Path, help="write initialized data RAM words")
     ap.add_argument("--endian", choices=("big", "little"), default="big")
     ap.add_argument("--data-base", type=lambda s: int(s, 0), default=0, help="first data-memory address for variables")
+    ap.add_argument("-O", "-O1", dest="optimize", action="store_true")
+    ap.add_argument("--obj-v2", action="store_true", help="emit binary relocatable object")
+    ap.add_argument("--program-base", type=lambda s: int(s, 0), default=0)
     ap.add_argument("--stack-frames", action="store_true", help="experimental stack ABI")
     ap.add_argument("--no-libc", action="store_true", help="do not link the bundled libc source")
     args = ap.parse_args(argv)
@@ -107,25 +110,39 @@ def main(argv: list[str]) -> int:
             args.output.write_text(preprocessed, encoding="utf-8")
             return 0
         asm = combine(modules)
+        if args.emit == "ir":
+            from c25ir import MachineIR
+            args.output.write_text(json.dumps(MachineIR.parse(asm).export(), indent=2) + "\n", encoding="utf-8")
+            return 0
         if args.emit == "asm":
             args.output.write_text(asm, encoding="utf-8")
             return 0
         if args.emit == "obj":
-            args.output.write_text(json.dumps(object_from_asm(args.inputs[0].stem, asm), indent=2) + "\n", encoding="utf-8")
+            if args.obj_v2:
+                from c25obj import build_object
+                obj = build_object(args.inputs[0].stem, asm)
+            else:
+                obj = object_from_asm(args.inputs[0].stem, asm)
+            args.output.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
             return 0
-        assembler = C25Assembler(asm, args.data_base)
-        words, _ = assembler.assemble()
+        if args.program_base:
+            from c25obj import build_object, link_objects
+            words, data, labels, data_labels = link_objects([build_object(args.inputs[0].stem, asm)], args.data_base, args.program_base)
+        else:
+            assembler = C25Assembler(asm, args.data_base)
+            words, _ = assembler.assemble()
+            data, labels, data_labels = assembler.data_image(), assembler.labels, assembler.data_labels
         args.output.write_bytes(words_to_bytes(words, args.endian))
         if args.data_image:
-            args.data_image.write_bytes(words_to_bytes(assembler.data_image(), args.endian))
+            args.data_image.write_bytes(words_to_bytes(data, args.endian))
         if args.map:
             lines = [
-                *(f"P:{name} 0x{addr:04X}" for name, addr in sorted(assembler.labels.items())),
-                *(f"D:{name} 0x{addr:04X}" for name, addr in sorted(assembler.data_labels.items())),
+                *(f"P:{name} 0x{addr:04X}" for name, addr in sorted(labels.items())),
+                *(f"D:{name} 0x{addr:04X}" for name, addr in sorted(data_labels.items())),
             ]
             args.map.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return 0
-    except (CompileError, PreprocessError) as exc:
+    except (CompileError, PreprocessError, ValueError, KeyError, OSError) as exc:
         print(f"c25tool: error: {exc}", file=sys.stderr)
         return 1
 
