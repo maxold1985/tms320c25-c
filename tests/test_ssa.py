@@ -53,3 +53,15 @@ class SSATests(unittest.TestCase):
         self.assertEqual(execute(src,optimize=True)[0],25)
         self.assertEqual(execute(src)[0],25)
         C25Assembler(asm,0x1000).assemble()
+
+    def test_natural_loop_report(self):
+        lines = ["LACK 0","SACL __tmp_1","loop:","LACL __tmp_1",
+                 "ADDK 1","SACL __tmp_1","BNZ loop","RET"]
+        r = build_ssa(lines,{"__tmp_1"},[])
+        self.assertEqual(len(r["loops"]),1)
+        loop = r["loops"][0]
+        self.assertEqual(loop["header"],1)
+        self.assertEqual(loop["latches"],[1])
+        self.assertEqual(loop["members"],[1])
+        self.assertEqual(loop["preheader"],0)
+        self.assertEqual(loop["exits"],[[1,2]])
