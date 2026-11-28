@@ -78,3 +78,52 @@ class LinkScriptTests(unittest.TestCase):
                 self.assertEqual(manifest["entry"],0x8000)
                 self.assertEqual(manifest["linker_script"],f"c67_{role}.ld")
             self.assertEqual(sdk([str(src),"--role","slave","-T",str(ROOT/"linker"/"c67_master.ld"),"-o",str(p/"bad")]),1)
+
+    def test_alignment_symbols_and_assertions(self):
+        src = SCRIPT.replace("ORIGIN = 0x8000", "ORIGIN = 0x8001").replace(".text 0x8100", ".text ALIGN(128)")
+        src += """
+        PROVIDE(__ram_start = ADDR(.data));
+        PROVIDE(__ram_last = ORIGIN(RAM) + LENGTH(RAM) - 1);
+        PROVIDE(__text_start = ADDR(.text));
+        ASSERT(SIZEOF(.text) <= 8 && SIZEOF(.data) <= LENGTH(RAM), "image too large");
+        """
+        script = Parser(src,"extended.ld").parse()
+        self.assertEqual(script.program_base,0x8080)
+        sym = script.resolve({".text":3,".data":2},{})
+        self.assertEqual(sym[("D","__ram_start")],0x9000)
+        self.assertEqual(sym[("D","__ram_last")],0x91ff)
+        self.assertEqual(sym[("P","__text_start")],0x8080)
+        self.assertNotIn(("D","__ram_start"),script.resolve({".text":3,".data":2},{("D","__ram_start"):7}))
+        with self.assertRaisesRegex(CompileError,"image too large"):
+            script.resolve({".text":9,".data":2},{})
+        with self.assertRaises(CompileError):
+            Parser(src.replace("ALIGN(128)","ALIGN(3)"),"bad.ld").parse()
+
+    def test_linker_provide_relocation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)
+            script=p/"layout.ld"; script.write_text(SCRIPT + """
+                PROVIDE(__base = ADDR(.data));
+                PROVIDE(__entry = ADDR(.text));
+                ASSERT(SIZEOF(.data) == 1, "one word required");
+            """)
+            src=p/"main.asm"; src.write_text(".text\nmain: LALK __base\n B __entry\n.data\nptr: .word P:__entry\n")
+            out=p/"program.bin"; data=p/"data.bin"; mapping=p/"program.map"
+            self.assertEqual(link([str(src),"-T",str(script),"-o",str(out),"--data-image",str(data),"--map",str(mapping)]),0)
+            self.assertEqual(data.read_bytes(),bytes.fromhex("8100"))
+            self.assertIn("D:__base 0x9000",mapping.read_text())
+            self.assertIn("P:__entry 0x8100",mapping.read_text())
+            self.assertEqual(out.read_bytes()[2:4],bytes.fromhex("9000"))
+            self.assertEqual(out.read_bytes()[-2:],bytes.fromhex("8100"))
+
+    def test_default_system21_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)
+            src=p/"main.c"; src.write_text("volatile int result; int main(){result=42;return 0;}")
+            out=p/"build"
+            self.assertEqual(sdk([str(src),"--with-sdk","-o",str(out)]),0)
+            manifest=json.loads((out/"manifest.json").read_text())
+            self.assertEqual(manifest["linker_script"],"system21.ld")
+            self.assertEqual(manifest["program"]["base"],0x8000)
+            self.assertEqual(manifest["data"]["base"],0x9000)
+            self.assertIn("D:__data_limit 0xEFFF",(out/"program.map").read_text())
