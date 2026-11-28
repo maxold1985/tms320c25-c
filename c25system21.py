@@ -45,8 +45,7 @@ def main(argv=None):
         slave = args.role == "slave"
         pfirst, plast = (SLAVE_PROGRAM_FIRST, SLAVE_PROGRAM_LAST) if slave else (PROGRAM_FIRST, PROGRAM_LAST)
         dfirst, dlast = (SLAVE_DATA_FIRST, SLAVE_DATA_LAST) if slave else (DATA_FIRST, DATA_LAST)
-        if slave and args.with_sdk:
-            raise CompileError("master C67 SDK cannot be included in slave profile; use system21_c67_slave.h")
+
         validate_region(args.program_base, 0, pfirst, plast, "program")
         validate_region(args.data_base, 0, dfirst, dlast, "data")
         with tempfile.TemporaryDirectory() as temp:
@@ -54,7 +53,10 @@ def main(argv=None):
             program, data, mapping = root/"program.bin", root/"data.bin", root/"program.map"
             cmd = [str(p.resolve()) for p in args.inputs]
             if args.with_sdk:
-                cmd.append(str(ROOT/"libc"/"system21_c67.c"))
+                if slave:
+                    cmd.append(str(ROOT/"libc"/"system21_c67_slave.c"))
+                else:
+                    cmd += [str(ROOT/"libc"/name) for name in ("system21_c67.c", "system21_math3d.c", "system21_mesh.c")]
             if args.with_fixed:
                 cmd.append(str(ROOT/"libc"/"c25fixed.c"))
             cmd += ["--stack-frames", "--startup", "--no-libc", "--program-base",
