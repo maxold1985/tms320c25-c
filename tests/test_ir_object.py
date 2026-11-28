@@ -7,6 +7,7 @@ from c25cc import C25Assembler, CompileError, compile_source, main as cc_main
 from c25ir import MachineIR
 from c25obj import build_object, link_objects
 from c25ld import main as ld_main
+from c25tool import main as tool_main
 
 
 class IRObjectTests(unittest.TestCase):
@@ -56,6 +57,21 @@ class IRObjectTests(unittest.TestCase):
             self.assertEqual(ld_main([str(obj), "-o", str(binary), "--data-base", "0x1000", "--data-image", str(data)]), 0)
             self.assertTrue(binary.stat().st_size)
             self.assertTrue(data.stat().st_size)
+
+    def test_driver_startup_and_string_library(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "main.c"
+            source.write_text('#include <string.h>\nint main(){ return strlen("abc"); }')
+            program, data, symbols = root/"p.bin", root/"d.bin", root/"p.map"
+            self.assertEqual(tool_main([str(source), "--startup", "--with-string", "--stack-frames", "--no-libc", "-O", "--data-base", "0x1000", "--program-base", "0x800", "-o", str(program), "--data-image", str(data), "--map", str(symbols)]), 0)
+            self.assertIn("P:_start 0x0800", symbols.read_text())
+            self.assertEqual(program.read_bytes()[:8], bytes.fromhex("ce01ce07ce02ce08"))
+
+    def test_direct_symbolic_data_initializer(self):
+        a = C25Assembler(".text\nstart: RET\n.data\np: .word P:start\nq: .word D:p\n", 0x100)
+        a.assemble()
+        self.assertEqual(a.data_image(), [0, 0x100])
 
     def test_extended_native_encodings(self):
         asm = """.text
