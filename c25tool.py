@@ -102,10 +102,11 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--map", type=Path)
     ap.add_argument("--data-image", type=Path, help="write initialized data RAM words")
     ap.add_argument("--endian", choices=("big", "little"), default="big")
-    ap.add_argument("--data-base", type=lambda s: int(s, 0), default=0, help="first data-memory address for variables")
+    ap.add_argument("--data-base", type=lambda s: int(s, 0), default=None, help="first data-memory address for variables")
     ap.add_argument("-O", "-O1", dest="optimize", action="store_true")
     ap.add_argument("--obj-v2", action="store_true", help="emit binary relocatable object")
-    ap.add_argument("--program-base", type=lambda s: int(s, 0), default=0)
+    ap.add_argument("--program-base", type=lambda s: int(s, 0))
+    ap.add_argument("-T", "--script", "--linker-script", type=Path, help="read MEMORY/SECTIONS/ENTRY linker script")
     ap.add_argument("--gc-functions", action="store_true", help="omit functions unreachable from main in closed C executable")
     ap.add_argument("--stack-words", type=int, help="software stack words (default 256; 512 with softfloat)")
     ap.add_argument("--stack-frames", action="store_true", help="experimental stack ABI")
@@ -124,6 +125,15 @@ def main(argv: list[str]) -> int:
     try:
         if args.data_image and args.emit != "bin":
             raise CompileError("--data-image requires binary output")
+        from c25linkscript import read_script
+        script = read_script(args.script) if args.script else None
+        if script:
+            if args.emit != "bin":
+                raise CompileError("linker script requires binary output")
+            script.check_bases(args.program_base, args.data_base)
+            args.program_base, args.data_base = script.program_base, script.data_base
+        else:
+            args.program_base, args.data_base = args.program_base or 0, args.data_base or 0
         pp = Preprocessor(include_dirs, defines)
         modules, preprocessed = mixed_modules(args, pp)
         if args.emit == "i":
@@ -145,13 +155,14 @@ def main(argv: list[str]) -> int:
                 obj = object_from_asm(args.inputs[0].stem, asm)
             args.output.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
             return 0
-        if args.program_base:
+        if script or args.program_base:
             from c25obj import build_object, link_objects
             words, data, labels, data_labels = link_objects([build_object(args.inputs[0].stem, asm)], args.data_base, args.program_base)
         else:
             assembler = C25Assembler(asm, args.data_base)
             words, _ = assembler.assemble()
             data, labels, data_labels = assembler.data_image(), assembler.labels, assembler.data_labels
+        entry = script.validate(words, data, labels) if script else None
         args.output.write_bytes(words_to_bytes(words, args.endian))
         if args.data_image:
             args.data_image.write_bytes(words_to_bytes(data, args.endian))
@@ -160,6 +171,8 @@ def main(argv: list[str]) -> int:
                 *(f"P:{name} 0x{addr:04X}" for name, addr in sorted(labels.items())),
                 *(f"D:{name} 0x{addr:04X}" for name, addr in sorted(data_labels.items())),
             ]
+            if entry is not None:
+                lines.append(f"ENTRY 0x{entry:04X}")
             args.map.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return 0
     except (CompileError, PreprocessError, ValueError, KeyError, OSError) as exc:
