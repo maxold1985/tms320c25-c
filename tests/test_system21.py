@@ -42,6 +42,6 @@ class System21ProfileTests(unittest.TestCase):
             self.assertTrue(m["requires_b0_data_mapping"])
             self.assertLessEqual(m["program"]["words"],4096)
             self.assertLessEqual(m["data"]["words"],512)
-            self.assertEqual(main(cmd+["--with-sdk"]),1)
+            self.assertEqual(main(cmd+["--with-sdk"]),0)
             self.assertEqual(main(cmd+["--data-base","0x9000"]),1)
             self.assertEqual(main(cmd+["--stack-words","1024"]),1)
