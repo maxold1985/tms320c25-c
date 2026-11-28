@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT_INCLUDE = ROOT / "include"
 DEFAULT_LIBC = ROOT / "libc" / "c25lib.c"
 DEFAULT_STRING = ROOT / "libc" / "c25string.c"
+DEFAULT_SOFTFLOAT = ROOT / "libc" / "c25softfloat.c"
 DEFAULT_STARTUP = ROOT / "libc" / "c25crt0.asm"
 ASM_SUFFIXES = {".asm", ".s", ".c25asm"}
 C_SUFFIXES = {".c"}
@@ -79,6 +80,10 @@ def mixed_modules(args: argparse.Namespace, pp: Preprocessor) -> tuple[list[str]
         if not has_c:
             raise CompileError("--with-string requires C inputs")
         c_sources.append(pp.preprocess_file(DEFAULT_STRING))
+    if args.with_softfloat:
+        if not has_c or not args.stack_frames:
+            raise CompileError("--with-softfloat requires C inputs and --stack-frames")
+        c_sources.append(pp.preprocess_file(DEFAULT_SOFTFLOAT))
     if c_sources:
         modules.insert(0, compile_source("\n".join(c_sources), stack_frames=args.stack_frames, optimize=args.optimize))
     if args.startup:
@@ -103,6 +108,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--program-base", type=lambda s: int(s, 0), default=0)
     ap.add_argument("--stack-frames", action="store_true", help="experimental stack ABI")
     ap.add_argument("--no-libc", action="store_true", help="do not link the bundled libc source")
+    ap.add_argument("--with-softfloat", action="store_true", help="include explicit binary32 software arithmetic API")
     ap.add_argument("--with-string", action="store_true", help="include freestanding string/memory runtime")
     ap.add_argument("--startup", action="store_true", help="prepend generic _start calling main; external RAM initialization required")
     args = ap.parse_args(argv)
