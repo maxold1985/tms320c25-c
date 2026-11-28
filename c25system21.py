@@ -47,6 +47,8 @@ def main(argv=None):
         pfirst, plast = (SLAVE_PROGRAM_FIRST, SLAVE_PROGRAM_LAST) if slave else (PROGRAM_FIRST, PROGRAM_LAST)
         dfirst, dlast = (SLAVE_DATA_FIRST, SLAVE_DATA_LAST) if slave else (DATA_FIRST, DATA_LAST)
 
+        if args.script is None and args.program_base is None and args.data_base is None:
+            args.script = ROOT / ("linker/c67_slave.ld" if slave else "system21.ld")
         if args.script:
             from c25linkscript import read_script
             script = read_script(args.script)
