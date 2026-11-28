@@ -754,16 +754,6 @@ class Parser:
     def statement(self) -> Stmt:
         if self.is_inline_asm_start():
             return self.inline_asm_statement()
-        if self.is_type_start():
-            ctype = self.type_spec()
-            name = self.expect("ident").value
-
-            init = None
-            if self.match("="):
-                init = self.expr()
-
-            self.expect(";")
-            return VarDecl(name, ctype, init)
         if self.current().kind == "{":
             return self.block()
         if self.is_type_start():
@@ -1051,6 +1041,7 @@ class CodeGen:
         self.structs: dict[str, StructDef] = {}
         self.locals: dict[str, str] = {}
         self.local_types: dict[str, CType] = {}
+        self.local_arrays: dict[str, int] = {}
         self.pointer_aliases: dict[str, str] = {}
         self.data_symbols: set[str] = set()
         self.function_params: dict[str, list[str]] = {}
@@ -1107,7 +1098,7 @@ class CodeGen:
                 for i in range(g.size):
                     v = values[i] if i < len(values) else 0
                     self.emit(f"{g.name}_{i}: .word {self.word(v)}")
-        for sym in sorted(self.data_symbols):
+        for sym in sorted(self.data_symbols, key=lambda n: tuple((0, int(p)) if p.isdigit() else (1, p) for p in re.split(r"(\d+)", n))):
             self.emit(f"{sym}: .word 0")
         return "\n".join(self.lines) + "\n"
 
@@ -1119,6 +1110,7 @@ class CodeGen:
         self.locals = {}
         self.local_types = {}
         self.pointer_aliases = {}
+        self.local_arrays = {}
         for param in fn.params:
             self.locals[param.name] = f"{fn.name}_{param.name}"
             self.local_types[param.name] = param.ctype
@@ -1207,6 +1199,44 @@ class CodeGen:
             return member
         return f"{fn}_{member}"
 
+    def is_array(self, name):
+        return name in self.local_arrays or (name not in self.local_types and self.global_sizes.get(name, 1) > 1)
+
+    def runtime_index(self, expr):
+        ctype = self.local_types.get(expr.name) or self.global_types.get(expr.name)
+        return not isinstance(expr.index, Num) or bool(ctype and ctype.pointer)
+
+    def emit_address(self, expr, func):
+        if isinstance(expr, Deref):
+            self.expr(expr.expr, func)
+        elif isinstance(expr, Index):
+            if not self.runtime_index(expr):
+                self.emit(f"    LALK {self.index_symbol(expr, func)}")
+                return
+            idx = self.temp()
+            self.expr(expr.index, func)
+            self.emit(f"    SACL {idx}")
+            ctype = self.local_types.get(expr.name) or self.global_types.get(expr.name)
+            if ctype and ctype.pointer:
+                self.emit(f"    LACL {self.symbol(expr.name, func)}")
+            elif self.is_array(expr.name):
+                self.emit(f"    LALK {self.index_symbol(Index(expr.name, Num(0)), func)}")
+            else:
+                raise CompileError("indexing requires an array or pointer")
+            self.emit(f"    ADD {idx}")
+        elif isinstance(expr, Var) and self.is_array(expr.name):
+            self.emit(f"    LALK {self.index_symbol(Index(expr.name, Num(0)), func)}")
+        else:
+            self.emit(f"    LALK {self.lvalue_symbol(expr, func)}")
+
+    def indirect_load(self, expr, func):
+        self.emit_address(expr, func)
+        addr = self.temp()
+        self.emit(f"    SACL {addr}")
+        self.emit(f"    LAR AR0, {addr}")
+        self.emit("    MAR *,AR0")
+        self.emit("    LAC *")
+
     def address_symbol(self, expr: Expr, func) -> str:
         if isinstance(expr, Var) and expr.name in self.globals and self.global_sizes.get(expr.name, 1) > 1:
             return f"{expr.name}_0"
@@ -1259,34 +1289,25 @@ class CodeGen:
             if array_match:
                 base = array_match.group(1)
                 size = int(array_match.group(2))
+                self.local_arrays[base] = size
+                self.local_types[base] = stmt.ctype
                 for i in range(size):
-                    self.data_symbols.add(f"{func}_{base}_{i}")
+                    self.data_symbols.add(f"{self.func_name(func)}_{base}_{i}")
                 return
             self.declare_symbol(stmt.name, stmt.ctype, func)
             if stmt.init is not None:
                 self.expr(stmt.init, func)
                 self.emit(f"    SACL {self.symbol(stmt.name, func)}")
         elif isinstance(stmt, Assign):
-            if isinstance(stmt.expr, AddressOf) and isinstance(stmt.target, Var):
-                pointer_sym = self.symbol(stmt.target.name, func)
-                self.pointer_aliases[pointer_sym] = self.address_symbol(stmt.expr.expr, func)
-                self.emit("    LACK 0")
-                self.emit(f"    SACL {pointer_sym}")
-                return
-            if isinstance(stmt.target, Deref):
+            if isinstance(stmt.target, Deref) or (isinstance(stmt.target, Index) and self.runtime_index(stmt.target)):
                 value = self.temp()
                 self.expr(stmt.expr, func)
                 self.emit(f"    SACL {value}")
-                if isinstance(stmt.target.expr, Var):
-                    pointer_sym = self.symbol(stmt.target.expr.name, func)
-                    if pointer_sym in self.pointer_aliases:
-                        self.emit(f"    LACL {value}")
-                        self.emit(f"    SACL {self.pointer_aliases[pointer_sym]}")
-                        return
-                self.expr(stmt.target.expr, func)
-                self.data_symbols.add("__ptr_tmp")
-                self.emit("    SACL __ptr_tmp")
-                self.emit("    LAR AR0, __ptr_tmp")
+                self.emit_address(stmt.target, func)
+                addr = self.temp()
+                self.emit(f"    SACL {addr}")
+                self.emit(f"    LAR AR0, {addr}")
+                self.emit("    MAR *,AR0")
                 self.emit(f"    LACL {value}")
                 self.emit("    SACL *")
                 return
@@ -1378,43 +1399,21 @@ class CodeGen:
             else:
                 self.emit(f"    LALK {value}")
         elif isinstance(expr, Var):
-            self.emit(f"    LACL {self.symbol(expr.name, func)}")
-        elif isinstance(expr, Index):
-            if isinstance(expr.index, Num):
-                sym = self.index_symbol(expr, func)
-                self.emit(f"    LAC {sym}")
-                return
-            idx = self.temp()
-            self.expr(expr.index, func)
-            self.emit(f"    SACL {idx}")
-
-            ctype = self.local_types.get(expr.name) or self.global_types.get(expr.name)
-            if ctype is not None and ctype.pointer:
-                self.emit(f"    LACL {self.symbol(expr.name, func)}")
+            if self.is_array(expr.name):
+                self.emit_address(expr, func)
             else:
-                base = self.index_symbol(Index(expr.name, Num(0)), func)
-                self.emit(f"    LALK {base}")
-            self.emit(f"    ADD {idx}")
-            self.data_symbols.add("__ptr_tmp")
-            self.emit("    SACL __ptr_tmp")
-            self.emit("    LAR AR0, __ptr_tmp")
-            self.emit("    LAC *")
-            return
+                self.emit(f"    LACL {self.symbol(expr.name, func)}")
+        elif isinstance(expr, Index):
+            if self.runtime_index(expr):
+                self.indirect_load(expr, func)
+            else:
+                self.emit(f"    LAC {self.index_symbol(expr, func)}")
         elif isinstance(expr, Field):
             self.emit(f"    LACL {self.field_symbol(expr, func)}")
         elif isinstance(expr, AddressOf):
-            self.emit(f"    LALK {self.address_symbol(expr.expr, func)}")
+            self.emit_address(expr.expr, func)
         elif isinstance(expr, Deref):
-            if isinstance(expr.expr, Var):
-                pointer_sym = self.symbol(expr.expr.name, func)
-                if pointer_sym in self.pointer_aliases:
-                    self.emit(f"    LACL {self.pointer_aliases[pointer_sym]}")
-                    return
-            self.expr(expr.expr, func)
-            self.data_symbols.add("__ptr_tmp")
-            self.emit("    SACL __ptr_tmp")
-            self.emit("    LAR AR0, __ptr_tmp")
-            self.emit("    LAC *") 
+            self.indirect_load(expr, func)
         elif isinstance(expr, Call):
             if expr.name in C25_BUILTINS:
                 self.builtin_call(expr, func)
@@ -2133,11 +2132,11 @@ class C25Assembler:
         if op in SHIFTED_DIRECT_OPS or op in DIRECT_OPS:
             if parts[1].startswith("*"):
                 return 1
-            return 2 if self.data_page(parts[1]) != 0 else 1
+            return 2
         if op in {"LAR", "SAR"}:
             if op == "LAR" and len(parts) >= 4:
                 return len([0xD001, self.value(parts[2]) & 0xFFFF]) + len(self.direct(0x6000, parts[3])) + len(self.direct(0x3000 | (self.ar(parts[1]) << 8), parts[3]))
-            return 2 if self.data_page(parts[2]) != 0 else 1
+            return 2
         if op == "LARK":
             return 1
         return 1
@@ -2210,7 +2209,7 @@ class C25Assembler:
                 return self.direct(0x6000 | (s << 8), parts[1])
             raise ValueError("SACL syntax: SACL addr or SACL addr, shift")
         if op == "LARP":
-            return [0xCE40 | self.ar(parts[1])]
+            return [0x5588 | self.ar(parts[1])]
         if op == "MAR":
             mode = parts[1].upper()
             next_ar = self.ar(parts[2]) if len(parts) >= 3 else None
@@ -2249,8 +2248,7 @@ class C25Assembler:
         addr = self.value(sym)
         words: list[int] = []
         page = addr >> 7
-        if page:
-            words.append(0xC800 | page)
+        words.append(0xC800 | page)
         words.append(base | (addr & 0x7F))
         return words
 
