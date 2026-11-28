@@ -118,7 +118,7 @@ def main(argv: list[str]) -> int:
                     objects.append(build_object(path.stem, obj["asm"]))
                 else:
                     raise CompileError(f"{path}: unsupported object format")
-            words, data, labels, data_labels = link_objects(objects, args.data_base, args.program_base)
+            words, data, labels, data_labels = link_objects(objects, args.data_base, args.program_base, script=script)
         else:
             asm = combine([load_module(path, i) for i, path in enumerate(args.inputs)])
             assembler = C25Assembler(asm, args.data_base)
