@@ -93,7 +93,7 @@ def build_object(name, asm):
             "symbols": symbols, "relocations": relocs}
 
 
-def link_objects(objects, data_base=0, program_base=0):
+def link_objects(objects, data_base=0, program_base=0, script=None):
     if not 0 <= data_base <= 65535 or not 0 <= program_base <= 65535:
         raise CompileError("base outside 16-bit address space")
     text, data, globals_, locals_, placements = [], [], {}, {}, []
@@ -125,6 +125,8 @@ def link_objects(objects, data_base=0, program_base=0):
                 globals_[key] = address
     if program_base + len(text) > 65536 or data_base + len(data) > 65536:
         raise CompileError("linked image exceeds address space")
+    if script is not None:
+        globals_.update(script.resolve({".text":len(text), ".data":len(data)}, globals_))
     for i, obj in enumerate(objects):
         for rel in obj["relocations"]:
             key = (rel["space"], rel["symbol"])
