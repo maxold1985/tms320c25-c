@@ -11,7 +11,7 @@ def signed(value, bits):
     return value - (1 << bits) if value & (1 << (bits - 1)) else value
 
 
-def execute(source, limit=100000, optimize=False):
+def execute(source, limit=100000, optimize=False, io_read=None, io_write=None):
     assembler = C25Assembler(compile_source(source, stack_frames=True, optimize=optimize),
                              data_base=0x1000)
     words, _ = assembler.assemble()
@@ -68,6 +68,14 @@ def execute(source, limit=100000, optimize=False):
         elif hi == 0x55:
             if lo & 128:
                 modify(lo)
+        elif 0x80 <= hi <= 0x8F:
+            if io_read is None:
+                raise AssertionError('unexpected I/O read')
+            memory[operand(lo)] = io_read(hi & 15) & 65535
+        elif 0xE0 <= hi <= 0xEF:
+            if io_write is None:
+                raise AssertionError('unexpected I/O write')
+            io_write(hi & 15, read(operand(lo)))
         elif hi in range(0x30, 0x38):
             ar[hi & 7] = read(operand(lo))
         elif hi in range(0x70, 0x78):
@@ -555,6 +563,27 @@ class ABIExecutionTests(unittest.TestCase):
         """
         self.assertEqual(execute(source), execute(source, optimize=True))
         self.assertEqual(execute(source, optimize=True)[0], 11)
+
+    def test_c67_sdk_mocked_ports(self):
+        root = Path(__file__).resolve().parents[1]
+        pp = Preprocessor([root / "include"])
+        lib = pp.preprocess_file(root / "libc" / "system21_c67.c")
+        writes = []
+        reads = []
+        def rd(port):
+            reads.append(port)
+            return {0: 0x5678, 1: 0x12, 9: 0}[port]
+        source = lib + """
+            int main() {
+                int xyz[12] = {1,2,3,4,5,6,7,8,9,10,11,12};
+                if (s21_point_read(0x00012345UL) != 0x00125678UL) return 1;
+                if (!s21_draw_quad(0x8001U, xyz)) return 2;
+                return 42;
+            }
+        """
+        self.assertEqual(execute(source, io_read=rd, io_write=lambda p,v: writes.append((p,v)))[0], 42)
+        self.assertEqual(reads, [0,1,9])
+        self.assertEqual(writes, [(3,1),(3,0x2345),(11,0),(12,0x8001)] + [(12,i) for i in range(1,13)] + [(11,1)])
 
     def test_opcode_reference(self):
         asm = """.text
