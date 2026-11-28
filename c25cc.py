@@ -1046,6 +1046,9 @@ class CodeGen:
         self.data_symbols: set[str] = set()
         self.function_params: dict[str, list[str]] = {}
         self.loop_stack: list[tuple[str, str]] = []
+        self.defined_functions = set()
+        self.frames = {}
+        self.frame_calls = []
 
     def label(self, prefix: str) -> str:
         self.label_id += 1
@@ -1067,6 +1070,7 @@ class CodeGen:
         self.global_types = {g.name: g.ctype for g in program.globals}
         self.global_sizes = {g.name: g.size for g in program.globals}
         self.structs = program.structs
+        self.defined_functions = {fn.name for fn in program.functions}
         self.function_params = {
         **C25_BUILTINS,
         **{name: [p.name for p in params] for name, params in program.prototypes.items()},
@@ -1079,6 +1083,7 @@ class CodeGen:
         for fn in program.functions:
             self.function(fn)
         self.emit("")
+        self.expand_frame_calls()
         self.emit(".data")
         for g in program.globals:
             values = g.value if isinstance(g.value, list) else [g.value]
@@ -1102,11 +1107,34 @@ class CodeGen:
             self.emit(f"{sym}: .word 0")
         return "\n".join(self.lines) + "\n"
 
+    def expand_frame_calls(self):
+        result = []
+        for line in self.lines:
+            match = re.fullmatch(r"; __abi_call_(\d+)", line)
+            if not match:
+                result.append(line)
+                continue
+            caller, callee, params, args = self.frame_calls[int(match.group(1))]
+            frame = self.frames[caller]
+            for slot in frame:
+                result.extend([f"    LACL {slot}", "    MAR *,AR1", "    SACL *+"])
+            for param, slot in zip(params, args):
+                target = f"{callee}_{param}"
+                self.data_symbols.add(target)
+                result.extend([f"    LACL {slot}", f"    SACL {target}"])
+            self.data_symbols.add("__abi_result")
+            result.extend([f"    CALL {callee}", "    SACL __abi_result"])
+            for slot in reversed(frame):
+                result.extend(["    MAR *,AR1", "    MAR *-", "    LAC *", f"    SACL {slot}"])
+            result.append("    LACL __abi_result")
+        self.lines = result
+
     def word(self, value: int) -> int:
         value &= 0xFFFF
         return value - 0x10000 if value & 0x8000 else value
 
     def function(self, fn: Function) -> None:
+        before = set(self.data_symbols)
         self.locals = {}
         self.local_types = {}
         self.pointer_aliases = {}
@@ -1117,9 +1145,13 @@ class CodeGen:
             self.data_symbols.add(self.locals[param.name])
         self.emit(f".global {fn.name}")
         self.emit(f"{fn.name}:")
+        if fn.name == "main":
+            self.emit("    LRLK AR1, __abi_stack_0")
+            self.data_symbols.update(f"__abi_stack_{i}" for i in range(256))
         if fn.params:
             self.emit("    ; parameters are memory ABI symbols, loaded by caller/stub")
         self.statement(fn.body, fn)
+        self.frames[fn.name] = sorted((self.data_symbols - before) - {s for s in self.data_symbols if s.startswith("__abi_")} - {f"{name}_{p}" for name, params in self.function_params.items() if name != fn.name for p in params})
         if not fn.body.statements or not isinstance(fn.body.statements[-1], Return):
             self.emit("    RET")
         self.emit("")
@@ -1423,11 +1455,22 @@ class CodeGen:
                 raise CompileError(f"unknown function {expr.name}")
             if len(params) != len(expr.args):
                 raise CompileError(f"{expr.name} expects {len(params)} args, got {len(expr.args)}")
-            for param, arg in zip(params, expr.args):
+            args = []
+            for arg in expr.args:
                 self.expr(arg, func)
-                self.emit(f"    SACL {expr.name}_{param}")
-                self.data_symbols.add(f"{expr.name}_{param}")
-            self.emit(f"    CALL {expr.name}")
+                slot = self.temp()
+                self.emit(f"    SACL {slot}")
+                args.append(slot)
+            if expr.name in self.defined_functions and "main" in self.defined_functions:
+                marker = len(self.frame_calls)
+                self.frame_calls.append((self.func_name(func), expr.name, params, args))
+                self.emit(f"; __abi_call_{marker}")
+            else:
+                for param, slot in zip(params, args):
+                    self.emit(f"    LACL {slot}")
+                    self.emit(f"    SACL {expr.name}_{param}")
+                    self.data_symbols.add(f"{expr.name}_{param}")
+                self.emit(f"    CALL {expr.name}")
         elif isinstance(expr, Unary):
             self.expr(expr.expr, func)
             if expr.op == "-":
