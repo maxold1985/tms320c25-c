@@ -9,7 +9,7 @@ import re
 import json
 from c25cc import CompileError
 
-TOKEN = re.compile(r"\s+|/\*[\s\S]*?\*/|//[^\n]*|#[^\n]*|0[xX][0-9a-fA-F]+[kKmM]?|\d+[kKmM]?|[A-Za-z_][A-Za-z_0-9]*|\.[A-Za-z_][A-Za-z_0-9]*(?:\.\*)?|"(?:[^"\\\\]|\\\\.)*"|==|!=|<=|>=|&&|\\|\\||[{}():;,>*=+\\-/<]|.")
+TOKEN = re.compile(r'\s+|/\*[\s\S]*?\*/|//[^\n]*|#[^\n]*|0[xX][0-9a-fA-F]+[kKmM]?|\d+[kKmM]?|[A-Za-z_][A-Za-z_0-9]*|\.[A-Za-z_][A-Za-z_0-9]*(?:\.\*)?|"(?:[^"\\]|\\.)*"|==|!=|<=|>=|&&|\|\||[{}():;,>*=+\-/<]|.')
 NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]*\Z")
 NUMBER = re.compile(r"(0[xX][0-9a-fA-F]+|\d+)([kKmM]?)\Z")
 
