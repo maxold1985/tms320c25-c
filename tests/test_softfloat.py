@@ -15,7 +15,7 @@ class SoftFloatTests(unittest.TestCase):
         for fn, args, expected in cases:
             with self.subTest(fn=fn, args=args):
                 source = self.library + "int main() { return " + fn + "(" + args + ") == " + expected + "; }"
-                self.assertEqual(execute(source, limit=1000000, optimize=True)[0], 1)
+                self.assertEqual(execute(source, limit=1000000, optimize=True, stack_words=512)[0], 1)
 
     def test_add_sub(self):
         self.check_cases([
