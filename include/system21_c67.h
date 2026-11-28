@@ -22,7 +22,7 @@ unsigned c25_io_write(int port, unsigned value);
 
 /* Addresses are DSP word addresses, not 68000 byte addresses. */
 #define s21_shared_read(address) (*(volatile unsigned *)(address))
-#define s21_shared_write(address,value) (*(volatile unsigned *)(address) = (value))
+#define s21_shared_write(address,value) *(volatile unsigned *)(address) = (value)
 
 unsigned long s21_point_read(unsigned long index);
 int s21_draw_quad(unsigned color, int *xyz);
