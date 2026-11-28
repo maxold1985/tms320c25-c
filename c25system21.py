@@ -13,6 +13,8 @@ from c25tool import main as tool_main
 ROOT = Path(__file__).resolve().parent
 PROGRAM_FIRST, PROGRAM_LAST = 0x8000, 0xbfff
 DATA_FIRST, DATA_LAST = 0x8000, 0xffff
+SLAVE_PROGRAM_FIRST, SLAVE_PROGRAM_LAST = 0x8000, 0x8fff
+SLAVE_DATA_FIRST, SLAVE_DATA_LAST = 0x0200, 0x03ff
 
 
 def validate_region(base, size_bytes, first, last, name):
@@ -20,13 +22,14 @@ def validate_region(base, size_bytes, first, last, name):
         raise CompileError(f"{name} must contain whole 16-bit words")
     words = size_bytes // 2
     if not first <= base <= last or words > last - base + 1:
-        raise CompileError(f"{name} does not fit mapped C67 master range")
+        raise CompileError(f"{name} does not fit mapped C67 range")
     return words
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("inputs", nargs="+", type=Path)
+    ap.add_argument("--role", choices=("master", "slave"), default="master")
     ap.add_argument("--program-base", required=True, type=lambda x: int(x, 0))
     ap.add_argument("--data-base", required=True, type=lambda x: int(x, 0))
     ap.add_argument("-o", "--output-dir", required=True, type=Path)
@@ -39,8 +42,13 @@ def main(argv=None):
     ap.add_argument("--no-opt", action="store_true")
     args = ap.parse_args(argv)
     try:
-        validate_region(args.program_base, 0, PROGRAM_FIRST, PROGRAM_LAST, "program")
-        validate_region(args.data_base, 0, DATA_FIRST, DATA_LAST, "data")
+        slave = args.role == "slave"
+        pfirst, plast = (SLAVE_PROGRAM_FIRST, SLAVE_PROGRAM_LAST) if slave else (PROGRAM_FIRST, PROGRAM_LAST)
+        dfirst, dlast = (SLAVE_DATA_FIRST, SLAVE_DATA_LAST) if slave else (DATA_FIRST, DATA_LAST)
+        if slave and args.with_sdk:
+            raise CompileError("master C67 SDK cannot be included in slave profile; use system21_c67_slave.h")
+        validate_region(args.program_base, 0, pfirst, plast, "program")
+        validate_region(args.data_base, 0, dfirst, dlast, "data")
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             program, data, mapping = root/"program.bin", root/"data.bin", root/"program.map"
@@ -65,16 +73,17 @@ def main(argv=None):
             if tool_main(cmd):
                 return 1
             pwords = validate_region(args.program_base, program.stat().st_size,
-                                     PROGRAM_FIRST, PROGRAM_LAST, "program")
+                                     pfirst, plast, "program")
             dwords = validate_region(args.data_base, data.stat().st_size,
-                                     DATA_FIRST, DATA_LAST, "data")
+                                     dfirst, dlast, "data")
             if f"P:_start 0x{args.program_base:04X}" not in mapping.read_text():
                 raise CompileError("startup entry is not at program base")
-            manifest = {"profile": "namco-system21-c67-master", "word_bits": 16,
+            manifest = {"profile": "namco-system21-c67-" + args.role, "word_bits": 16,
                         "byte_order": "big", "entry": args.program_base,
                         "program": {"file": "program.bin", "base": args.program_base, "words": pwords},
                         "data": {"file": "data.bin", "base": args.data_base, "words": dwords},
-                        "requires_external_loader": True, "mame_execution_validated": False}
+                        "requires_external_loader": True, "mame_execution_validated": False,
+                        "requires_b0_data_mapping": slave and args.data_base < 0x0300}
             args.output_dir.mkdir(parents=True, exist_ok=True)
             for f in (program, data, mapping):
                 (args.output_dir/f.name).write_bytes(f.read_bytes())
