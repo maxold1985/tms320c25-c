@@ -103,3 +103,18 @@ def allocate(lines, candidates, frame_calls, registers=("AR4","AR5","AR6","AR7")
                 color += 1
             spills[name] = color
     return assigned, spills, pinned
+
+def allocation_report(lines, candidates, frame_calls, assigned, spills, pinned):
+    graph, _, across_calls, live_in, live_out = analyze(lines, candidates, frame_calls)
+    return {
+        "temporaries": len(candidates),
+        "register_temporaries": len(assigned),
+        "spill_temporaries": len(spills),
+        "spill_words": max(spills.values(), default=-1) + 1,
+        "pinned_temporaries": sorted(pinned),
+        "live_across_calls": sorted(across_calls),
+        "registers": dict(sorted(assigned.items())),
+        "spill_colors": dict(sorted(spills.items())),
+        "interference": {name: sorted(neighbors) for name, neighbors in sorted(graph.items())},
+        "peak_live_words": max((len(live) for live in live_in+live_out), default=0)
+    }
