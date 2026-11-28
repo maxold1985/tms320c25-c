@@ -467,6 +467,29 @@ class ABIExecutionTests(unittest.TestCase):
         """)
         self.assertEqual(result, 42)
 
+    def test_string_runtime(self):
+        root = Path(__file__).resolve().parents[1]
+        library = Preprocessor([root / "include"]).preprocess_file(root / "libc" / "c25string.c")
+        result, _ = execute(library + """
+            int main() {
+                char s[8] = "abc";
+                char t[8];
+                if (strlen(s) != 3) return 1;
+                strcpy(t, s);
+                strcat(t, "de");
+                if (strcmp(t, "abcde") != 0) return 2;
+                memmove(t + 1, t, 4);
+                if (memcmp(t, "aabcd", 5) != 0) return 3;
+                memset(t, 'X', 2);
+                if (t[0] != 'X' || t[1] != 'X') return 4;
+                strncpy(s, "a", 4);
+                if (s[3] != 0 || strlen(s) != 1) return 5;
+                if (strchr(t, 'b') != t + 2) return 6;
+                return 42;
+            }
+        """)
+        self.assertEqual(result, 42)
+
     def test_opcode_reference(self):
         asm = """.text
 main:
