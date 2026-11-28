@@ -1,5 +1,7 @@
 """Focused wordcode interpreter for ABI tests, not a full C25 emulator."""
 import unittest
+from pathlib import Path
+from c25cpp import Preprocessor
 
 from c25cc import C25Assembler, compile_source
 
@@ -441,6 +443,25 @@ class ABIExecutionTests(unittest.TestCase):
                 if (p[1] != 'F' || p[2] != 0) return 3;
                 if (sum(n) != 7) return 4;
                 if (a[0] != 123456L || a[1] != -5L) return 5;
+                return 42;
+            }
+        """)
+        self.assertEqual(result, 42)
+
+    def test_fixed_point_library(self):
+        root = Path(__file__).resolve().parents[1]
+        pp = Preprocessor([root / "include"])
+        library = pp.preprocess_file(root / "libc" / "c25fixed.c")
+        result, _ = execute(library + """
+            int main() {
+                if (q15_mul(16384, 16384) != 8192) return 1;
+                if (q15_mul(-32768, -32768) != 32767) return 2;
+                if (q15_add(30000, 30000) != 32767) return 3;
+                if (q15_sub(-30000, 30000) != -32768) return 4;
+                if (q15_div(8192, 16384) != 16384) return 5;
+                if (q15_from_q30(q30_from_q15(-8192)) != -8192) return 6;
+                if (q30_add(2147483647L, 1L) != 2147483647L) return 7;
+                if (q30_sub(-2147483647L-1L, 1L) != -2147483647L-1L) return 8;
                 return 42;
             }
         """)
