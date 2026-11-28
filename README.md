@@ -143,7 +143,7 @@ resolves program labels, allocates data symbols from `--data-base`, and injects
 ## Current ANSI C Gaps
 
 The toolchain now has the requested layers, but it is not a certified complete
-ANSI C compiler. Missing areas include full C integer promotions, `float`, unions, wide struct fields, full enum scoping, variadic macros/stringification/token pasting, a production-ready stack ABI, full C pointer semantics, full separate-compilation C ABI, a higher-level SSA IR, and most of the hosted ANSI C library.
+ANSI C compiler. Missing areas include full C integer promotions, `float`, general unions/aggregate layout and copying, full enum scoping, variadic macros/stringification/token pasting, a production-ready stack ABI, full C pointer semantics, full separate-compilation C ABI, a higher-level SSA IR, and most of the hosted ANSI C library.
 
 ## Experimental dynamic stack ABI
 
@@ -165,7 +165,7 @@ not a verified System 21 memory allocation. The program entry is main.
 The loader must initialize global data separately when using raw program ROM.
 
 Only internal calls in a single translation unit are supported in this mode.
-External calls, inline assembly and intrinsics are not yet supported. Signed and unsigned word division are generated inline. Interrupt reentrancy is not supported. The instruction-level test
+External calls, inline assembly and most older intrinsics are not yet supported; c25_io_read and c25_io_write are stack-safe. Signed and unsigned word division are generated inline. Interrupt reentrancy is not supported. The instruction-level test
 interpreter covers only the ABI subset and is not a replacement for MAME or
 hardware validation. Default compilation retains the legacy ABI.
 
@@ -179,7 +179,7 @@ uses MPYU and two MPY cross-products; division uses a 32-step restoring
 algorithm, including a divide-by-zero halt. Mixed-width scalar arguments
 and 32-bit return values require `--stack-frames`. This is a private ABI.
 
-32-bit arrays, pointer indexing, dereferencing pointers to long and taking addresses of long objects are supported. 32-bit struct fields remain unsupported. Global initializers remain restricted to simple constants; integer promotions and constant folding
+32-bit arrays, pointer indexing, dereferencing pointers to long and taking addresses of long objects are supported. Direct access to scalar 32-bit struct fields is supported, including nested structs. Arrays of wide members, aggregate pointers and general aggregate copying remain unsupported. Global initializers remain restricted to simple constants; integer promotions and constant folding
 are not fully ANSI C compatible. Signed overflow is not defined by C.
 The instruction-level test harness is not hardware or MAME validation.
 
@@ -187,7 +187,7 @@ The instruction-level test harness is not hardware or MAME validation.
 
 Function-like macros support nested argument expressions and recursive expansion guards. #if supports integer expressions, defined(), short-circuit logical operators and #elif chains. Quoted strings are preserved during macro expansion. Variadic macros, token pasting, stringification and invocations spanning unspliced physical lines are not supported.
 
-String literals are pooled in data memory as null-terminated 16-bit character words. Local/global arrays support inferred bounds and initializer lists; omitted elements are zero-filled. Global pointer initializers requiring relocations are not yet supported. Enums are file-scope standalone declarations; nested struct values with 16-bit scalar fields are supported, not general aggregate copying.
+String literals are pooled in data memory as null-terminated 16-bit character words. Local/global arrays support inferred bounds and initializer lists; omitted elements are zero-filled. Global pointer initializers requiring relocations are not yet supported. Enums are file-scope standalone declarations; nested struct values with 16- and 32-bit scalar fields are supported, not general aggregate copying. Standalone unions with scalar members share one or two words; nested unions and aggregate arrays are not supported.
 
 ## Program and data images
 
@@ -195,7 +195,7 @@ String literals are pooled in data memory as null-terminated 16-bit character wo
 python c25tool.py main.c --stack-frames --no-libc --data-base 0x1000 -o program.bin --data-image data.bin --map program.map
 ```
 
-The program binary contains instructions; the data image contains contiguous initialized RAM words starting at --data-base, including zero-filled storage. Load the two separately. The address 0x1000 is illustrative, not a verified System 21 memory location. The linker and standalone compiler also accept --data-image. The driver supports --stack-frames for C sources combined into one translation unit only. The map provides the main entry address. No board-specific startup/loader is provided.
+The program binary contains instructions; the data image contains contiguous initialized RAM words starting at --data-base, including zero-filled storage. Load the two separately. The address 0x1000 is illustrative, not a verified System 21 memory location. The linker and standalone compiler also accept --data-image. The driver supports --stack-frames for C sources combined into one translation unit only. The map provides the main entry address. The C67 profile below wraps the generic startup; loading remains external.
 
 ## Fixed-point library
 
@@ -203,7 +203,7 @@ The program binary contains instructions; the data image contains contiguous ini
 python c25tool.py main.c libc/c25fixed.c --stack-frames --no-libc --data-base 0x1000 -o program.bin --data-image data.bin --map program.map
 ```
 
-Include <c25fixed.h>. Q1.15 uses signed 16-bit words; Q2.30 uses signed 32-bit longs. Functions include saturating Q15 add/subtract/multiply/divide, Q15/Q30 conversion and saturating Q30 add/subtract. Q15 multiplication truncates via arithmetic right shift; division truncates toward zero and saturates on zero denominator (0/0 yields zero). Q30 multiplication/division are not included yet.
+Include <c25fixed.h>. Q1.15 uses signed 16-bit words; Q2.30 uses signed 32-bit longs. Functions include saturating Q15 add/subtract/multiply/divide, Q15/Q30 conversion and saturating Q30 add/subtract/multiply/divide. Q15 multiplication truncates via arithmetic right shift; division truncates toward zero and saturates on zero denominator (0/0 yields zero). Q30 multiplication uses a two-limb 64-bit intermediate and division generates 30 fractional bits; both truncate toward zero and saturate on overflow. Division by zero saturates (0/0 is zero).
 
 ## Machine IR and optimization
 
@@ -260,4 +260,50 @@ strcmp, strcpy, strncpy, strcat, strchr, memcpy, memmove, memset and memcmp.
 Sizes are measured in 16-bit addressable C bytes. Memory bounds remain the
 caller's responsibility. limits.h now reflects CHAR_BIT=16; stdint.h provides
 32-bit integer aliases. No hosted file I/O, heap allocator, interrupts,
-IEEE-754 software float or System 21 board initialization is supplied.
+IEEE-754 software float or complete System 21 board initialization is supplied.
+
+## Experimental Namco System 21 C67 master profile
+
+```sh
+python c25system21.py examples/system21_c67_smoke.c --program-base 0x8000 --data-base 0x9000 --with-sdk -o build/c67
+```
+
+The profile checks the MAME C67 master external program RAM window
+(0x8000–0xbfff) and shared data window (0x8000–0xffff) in DSP word addresses.
+It generates program.bin, data.bin, program.map and manifest.json. Both
+images are big-endian; _start is the entry address. These addresses are
+mapped in MAME but are **not guaranteed free of existing firmware or host
+CPU accesses**. Use only an isolated homebrew/debug test setup and select
+unused regions. This is not a ROM replacement or a complete board boot path.
+The slave DSP has a different memory map and is not supported by this profile.
+
+The C67 SDK adds constant-port IN/OUT intrinsics, shared RAM access macros,
+a zero-extended 24-bit point ROM read and a 13-word direct-quad submission
+(color plus four screen x/y/z triples). The direct-draw helper requires
+ownership of a clean FIFO. Mock I/O tests verify the word sequence, not
+rendering or actual device timing.
+
+For a manual debugger smoke test, open a compatible C67 machine with
+MAME -debug and identify the master DSP in the debugger. The source currently
+names the device :namcos21dsp_c67:dspmaster. With the emulation halted and
+the images in the MAME working directory, the documented debugger command
+forms are:
+
+```text
+focus :namcos21dsp_c67:dspmaster
+load program.bin,8000
+loadd data.bin,9000
+do pc=8000
+```
+
+Check the disassembly against program.map before stepping; inspect
+smoke_result at its D: address after main finishes (expected 0x002a).
+The other CPUs can still execute and overwrite shared state; this is a
+manual experiment, not an automated MAME integration. No execution in MAME
+has been performed by the toolchain test suite.
+
+References:
+- https://github.com/mamedev/mame/blob/master/src/mame/namco/namcos21_dsp_c67.cpp
+- https://github.com/mamedev/mame/blob/master/src/mame/namco/namcos21_3d.cpp
+- https://docs.mamedev.org/debugger/memory.html
+- https://docs.mamedev.org/debugger/general.html
