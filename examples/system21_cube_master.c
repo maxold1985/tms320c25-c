@@ -4,6 +4,9 @@
  */
 #include <system21_c67.h>
 #include <system21_math3d.h>
+#ifdef S21_HOST_BOOT
+#include <system21_host_boot.h>
+#endif
 
 volatile unsigned smoke_result;
 int main(void) {
@@ -25,6 +28,13 @@ int main(void) {
     int v[3];
     unsigned payload[55];
     int i = 0;
+    #ifdef S21_HOST_BOOT
+    int tries = 30000;
+    while (s21_shared_read(S21_HOST_DSP_WORD) != S21_HOST_GO) {
+        tries -= 1;
+        if (tries == 0) return 10;
+    }
+    #endif
     payload[0] = 0xc067U;
     while (i < 8) {
         s21_transform(v,matrix,vertices+i*3,translation);
