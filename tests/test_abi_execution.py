@@ -388,6 +388,45 @@ class ABIExecutionTests(unittest.TestCase):
         """)
         self.assertEqual(result, 42)
 
+    def test_long_arrays_and_pointer_arithmetic(self):
+        result, _ = execute("""
+            long global[2] = {100000L, 200000L};
+            long read(long *p, int i) { return p[i]; }
+            int main() {
+                long a[3];
+                long *p = a;
+                int i = 1;
+                a[0] = global[1];
+                p[i] = 300000L;
+                *(p + 2) = -70000L;
+                if (read(a, 1) != 300000L) return 1;
+                if (a[0] != 200000L) return 2;
+                if (a[2] != -70000L) return 3;
+                if ((p+2)-p != 2) return 4;
+                long x = 123456L;
+                long *q = &x;
+                *q = -123456L;
+                if (x != -123456L) return 5;
+                return 42;
+            }
+        """)
+        self.assertEqual(result, 42)
+
+    def test_enums_and_nested_structs(self):
+        result, _ = execute("""
+            enum State { START = -1, WAIT, RUN = 8, END };
+            struct Vec { int x; int y; };
+            struct Entity { struct Vec p; enum State state; };
+            int main() {
+                struct Entity e;
+                e.p.x = END;
+                e.p.y = WAIT;
+                e.state = RUN;
+                return e.p.x + e.p.y + e.state + sizeof(struct Entity);
+            }
+        """)
+        self.assertEqual(result, 20)
+
     def test_opcode_reference(self):
         asm = """.text
 main:
