@@ -236,7 +236,7 @@ class VarDecl(Stmt):
 @dataclasses.dataclass
 class Decl(Stmt):
     name: str
-    init: "Expr | None"
+    init: "Expr | list[Expr] | None"
     ctype: CType = dataclasses.field(default_factory=CType)
 
 
@@ -307,6 +307,11 @@ class Num(Expr):
     value: int
     unsigned: bool = False
     wide: bool = False
+
+
+@dataclasses.dataclass
+class StringLiteral(Expr):
+    value: str
 
 
 @dataclasses.dataclass
@@ -533,17 +538,15 @@ class Parser:
                 is_array = False
                 if self.match("["):
                     is_array = True
-                    size_tok = self.expect("number")
-                    size = int(size_tok.value.rstrip("uU"), 0)
-                    if size <= 0:
-                        raise CompileError(f"{size_tok.line}:{size_tok.col}: array size must be positive")
-                    self.expect("]")
+                    size = self.array_bound()
 
                 value: int | list[int] = 0
 
                 if self.match("="):
                     if self.current().kind == "{":
                         value = self.initializer_list()
+                    elif is_array and self.current().kind == "string":
+                        value = self.string_initializer(ctype, size)
                     else:
                         init_expr = self.expr()
                         if not self.is_const_init(init_expr):
@@ -552,12 +555,46 @@ class Parser:
                         value = self.eval_const(init_expr)
 
                 self.expect(";")
-                
+                if is_array:
+                    if size == 0:
+                        if not isinstance(value, list) or not value:
+                            raise CompileError("array with inferred bound needs a nonempty initializer")
+                        size = len(value)
+                    if isinstance(value, list) and len(value) > size:
+                        raise CompileError("too many array initializers")
                 globals_.append(Global(name, value, size, ctype, is_array))
                 print("ADD GLOBAL:", name, ctype, value, size)
                 print("AFTER GLOBAL:", self.current().kind, self.current().value)
         return Program(globals_, funcs, prototypes, self.structs, dict(self.typedefs), return_types)
         
+    def array_bound(self):
+        if self.match("]"):
+            return 0
+        value = self.eval_const(self.expr())
+        if value <= 0:
+            raise CompileError("array size must be positive")
+        self.expect("]")
+        return value
+
+    def string_initializer(self, ctype, size):
+        if ctype.pointer or ctype.base not in {"char", "uint16_t"}:
+            raise CompileError("string initializer requires a character array")
+        text = self.string_literal().value
+        values = [ord(c) for c in text]
+        if any(v > 65535 for v in values):
+            raise CompileError("character exceeds target word")
+        if not size or len(values) < size:
+            values.append(0)
+        if size and len(values) > size:
+            raise CompileError("string initializer exceeds array")
+        return values
+
+    def string_literal(self):
+        text = self.expect("string").value
+        while tok := self.match("string"):
+            text += tok.value
+        return StringLiteral(text)
+
     def initializer_list(self) -> list[int]:
         values: list[int] = []
 
@@ -568,10 +605,7 @@ class Parser:
                 values.extend(self.initializer_list())
             else:
                 expr = self.expr()
-                if not isinstance(expr, Num):
-                    cur = self.current()
-                    raise CompileError(f"{cur.line}:{cur.col}: initializer must be constant")
-                values.append(expr.value)
+                values.append(self.eval_const(expr))
 
             self.match(",")
 
@@ -882,13 +916,27 @@ class Parser:
             ctype = self.type_spec()
             name = self.expect("ident").value
             if self.match("["):
-                size_tok = self.expect("number")
-                size = int(size_tok.value.rstrip("uU"), 0)
-                if size <= 0:
-                    raise CompileError(f"{size_tok.line}:{size_tok.col}: array size must be positive")
-                self.expect("]")
+                size = self.array_bound()
+                init = None
+                if self.match("="):
+                    if self.current().kind == "string":
+                        init = [Num(v) for v in self.string_initializer(ctype, size)]
+                    else:
+                        self.expect("{")
+                        init = []
+                        while not self.match("}"):
+                            init.append(self.expr())
+                            if self.match("}"):
+                                break
+                            self.expect(",")
+                if size == 0:
+                    if not init:
+                        raise CompileError("array with inferred bound needs initializer")
+                    size = len(init)
+                if init is not None and len(init) > size:
+                    raise CompileError("too many local array initializers")
                 self.expect(";")
-                return Decl(f"{name}[{size}]", None, ctype)
+                return Decl(f"{name}[{size}]", init, ctype)
             init = self.expr() if self.match("=") else None
             self.expect(";")
             return Decl(name, init, ctype)
@@ -1095,6 +1143,8 @@ class Parser:
         return self.primary()
 
     def primary(self) -> Expr:
+        if self.current().kind == "string":
+            return self.string_literal()
         if tok := self.match("number"):
             raw = tok.value.rstrip("uUlL")
             suffix = tok.value[len(raw):].lower()
@@ -1181,6 +1231,7 @@ class CodeGen:
         self.defined_functions = set()
         self.frames = {}
         self.frame_calls = []
+        self.string_pool = {}
 
     def label(self, prefix: str) -> str:
         self.label_id += 1
@@ -1262,6 +1313,9 @@ class CodeGen:
                 for i in range(g.size):
                     v = values[i] if i < len(values) else 0
                     self.emit(f"{g.name}_{i}: .word {self.word(v)}")
+        for text, name in self.string_pool.items():
+            for i, value in enumerate([ord(c) for c in text] + [0]):
+                self.emit(f"{name}_{i}: .word {self.word(value)}")
         ordered = sorted(self.data_symbols, key=lambda n: tuple((0, int(p)) if p.isdigit() else (1, p) for p in re.split(r"(\d+)", n)))
         for sym in ordered:
             if sym.endswith("__hi") and sym[:-4] in self.data_symbols:
@@ -1657,6 +1711,10 @@ class CodeGen:
                 self.local_types[base] = stmt.ctype
                 for i in range(size * (2 if self.wide_type(stmt.ctype) else 1)):
                     self.data_symbols.add(f"{self.func_name(func)}_{base}_{i}")
+                if stmt.init is not None:
+                    for i in range(size):
+                        expr = stmt.init[i] if i < len(stmt.init) else Num(0)
+                        self.statement(Assign(Index(base, Num(i)), expr), func)
                 return
             self.declare_symbol(stmt.name, stmt.ctype, func)
             if stmt.init is not None:
@@ -1766,6 +1824,8 @@ class CodeGen:
                 self.emit(f"    {line}")
 
     def expression_type(self, expr):
+        if isinstance(expr, StringLiteral):
+            return CType("char", 1, is_const=True)
         if isinstance(expr, Num):
             if expr.wide:
                 return CType("ulong" if expr.unsigned else "long")
@@ -1832,7 +1892,12 @@ class CodeGen:
             self.emit(f"    LAC {slot}")
 
     def emit_expr(self, expr: Expr, func: str) -> None:
-        if isinstance(expr, Num):
+        if isinstance(expr, StringLiteral):
+            if any(ord(c) > 65535 for c in expr.value):
+                raise CompileError("character exceeds target word")
+            name = self.string_pool.setdefault(expr.value, f"__strlit_{len(self.string_pool)}")
+            self.emit(f"    LALK {name}_0")
+        elif isinstance(expr, Num):
             if expr.wide:
                 self.emit(f"    LALK {self.word(expr.value >> 16)}, 15")
                 self.emit("    SFL")
