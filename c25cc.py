@@ -18,7 +18,7 @@ from pathlib import Path
 
 
 KEYWORDS = { "int", "return", "if", "else", "while", "for", "do", "break", "continue", "struct", "typedef", "volatile", "const", "void",
-            "uint16_t","int16_t", "sizeof", "char", "short", "signed", "unsigned",}
+            "uint16_t","int16_t", "sizeof", "char", "short", "signed", "unsigned", "long",}
 C25_REGS = {f"AR{i}": i for i in range(8)}
 C25_PORTS = {f"PA{digit}": value for value, digit in enumerate("0123456789ABCDEF")}
 C25_MMR = {
@@ -56,7 +56,7 @@ TOKEN_RE = re.compile(
   | (?P<comment>//[^\n]*|/\*.*?\*/)
   | (?P<charlit>'(?:\\.|[^'\\\n])*')
   | (?P<string>"(?:\\.|[^"\\])*")
-  | (?P<number>(?:0[xX][0-9a-fA-F]+|\d+)[uU]?)
+  | (?P<number>(?:0[xX][0-9a-fA-F]+|\d+)(?:[uU][lL]?|[lL][uU]?)?)
   | (?P<ident>[A-Za-z_][A-Za-z0-9_]*)
   | (?P<op>\|\||&&|->|==|!=|<=|>=|\+=|-=|\*=|/=|%=|<<|>>|[+\-*/%<>=!;:,.(){}\[\]&|^])
   | (?P<bad>.)
@@ -305,6 +305,7 @@ class Expr:
 class Num(Expr):
     value: int
     unsigned: bool = False
+    wide: bool = False
 
 
 @dataclasses.dataclass
@@ -458,6 +459,8 @@ class Parser:
         if ctype.pointer:
             return 1
 
+        if ctype.base in ("long", "ulong"):
+            return 2
         if ctype.base in ("int", "uint16_t", "int16_t", "char", "short"):
             return 1
 
@@ -675,6 +678,7 @@ class Parser:
                 "short",
                 "signed",
                 "unsigned",
+                "long",
                 "uint16_t",
                 "int16_t",
                 "void",
@@ -688,6 +692,7 @@ class Parser:
                 "short",
                 "signed",
                 "unsigned",
+                "long",
                 "uint16_t",
                 "int16_t",
                 "void",
@@ -712,14 +717,21 @@ class Parser:
         tok = self.current()
         if tok.kind == "unsigned":
             self.i += 1
-            if self.match("short"):
+            if self.match("long"):
                 self.match("int")
-            elif not self.match("char"):
-                self.match("int")
-            base = "uint16_t"
+                base = "ulong"
+            else:
+                if self.match("short"):
+                    self.match("int")
+                elif not self.match("char"):
+                    self.match("int")
+                base = "uint16_t"
         elif tok.kind == "signed":
             self.i += 1
-            if self.match("char"):
+            if self.match("long"):
+                self.match("int")
+                base = "long"
+            elif self.match("char"):
                 base = "char"
             elif self.match("short"):
                 self.match("int")
@@ -727,6 +739,10 @@ class Parser:
             else:
                 self.match("int")
                 base = "int"
+        elif tok.kind == "long":
+            self.i += 1
+            self.match("int")
+            base = "long"
         elif tok.kind == "char":
             self.i += 1
             base = "char"
@@ -972,6 +988,8 @@ class Parser:
 
     def fold_binary(self, op: str, left: Expr, right: Expr) -> Expr:
         if isinstance(left, Num) and isinstance(right, Num):
+            if left.wide or right.wide:
+                return Binary(op, left, right)
             unsigned = left.unsigned if op in {"<<", ">>"} else left.unsigned or right.unsigned
             a, b = left.value, right.value
             if unsigned:
@@ -1031,12 +1049,14 @@ class Parser:
 
     def primary(self) -> Expr:
         if tok := self.match("number"):
-            raw = tok.value.rstrip("uU")
+            raw = tok.value.rstrip("uUlL")
+            suffix = tok.value[len(raw):].lower()
             value = int(raw, 0)
-            unsigned = raw != tok.value or (raw.lower().startswith("0x") and 32767 < value <= 65535)
-            if unsigned and value > 65535:
-                raise CompileError("unsigned long constants are not supported")
-            return Num(value, unsigned)
+            wide = "l" in suffix or value > 65535
+            unsigned = "u" in suffix or (raw.lower().startswith("0x") and (value > 0x7fffffff if wide else value > 32767))
+            if value > 0xffffffff or (wide and not unsigned and value > 0x7fffffff):
+                raise CompileError("integer constant exceeds supported 32-bit type")
+            return Num(value, unsigned, wide)
 
         if tok := self.match("ident"):
             if self.match("("):
@@ -1134,6 +1154,15 @@ class CodeGen:
         self.global_sizes = {g.name: g.size for g in program.globals}
         self.structs = program.structs
         self.return_types = program.return_types
+        for name, ctype in self.return_types.items():
+            if self.wide_type(ctype):
+                raise CompileError("32-bit function returns are not yet supported")
+        for params in list(program.prototypes.values()) + [f.params for f in program.functions]:
+            if any(self.wide_type(p.ctype) for p in params):
+                raise CompileError("32-bit function parameters are not yet supported")
+        for st in program.structs.values():
+            if any(self.wide_type(f.ctype) for f in st.fields):
+                raise CompileError("32-bit struct members are not yet supported")
         self.defined_functions = {fn.name for fn in program.functions}
         if self.stack_frames and 'main' not in self.defined_functions:
             raise CompileError('stack frames require a single translation unit with main')
@@ -1157,7 +1186,13 @@ class CodeGen:
         for g in program.globals:
             values = g.value if isinstance(g.value, list) else [g.value]
 
-            if g.ctype.is_struct() and g.ctype.pointer == 0:
+            if self.wide_type(g.ctype):
+                if g.size != 1 or isinstance(g.value, list):
+                    raise CompileError("32-bit arrays are not yet supported")
+                v = values[0]
+                self.emit(f"{g.name}: .word {self.word(v)}")
+                self.emit(f"{g.name}__hi: .word {self.word(v >> 16)}")
+            elif g.ctype.is_struct() and g.ctype.pointer == 0:
                 fields = self.struct_fields(g.ctype)
 
                 for i, field in enumerate(fields):
@@ -1393,7 +1428,9 @@ class CodeGen:
                 self.data_symbols.add(f"{fn}_{name}_{field}")
             return
         self.local_types[name] = ctype
-        self.symbol(name, func)
+        sym = self.symbol(name, func)
+        if self.wide_type(ctype):
+            self.data_symbols.add(sym + "__hi")
 
     def lvalue_symbol(self, target: Expr, func) -> str:
         if isinstance(target, Var):
@@ -1494,10 +1531,11 @@ class CodeGen:
             self.locals[stmt.name] = sym
             self.local_types[stmt.name] = stmt.ctype
             self.data_symbols.add(sym)
+            if self.wide_type(stmt.ctype):
+                self.data_symbols.add(sym + "__hi")
 
             if stmt.init is not None:
-                self.expr(stmt.init, func)
-                self.emit(f"    SACL {sym}")
+                self.store_typed(sym, stmt.ctype, stmt.init, func)
 
             return
         if isinstance(stmt, InlineAsm):
@@ -1513,6 +1551,8 @@ class CodeGen:
             if array_match:
                 base = array_match.group(1)
                 size = int(array_match.group(2))
+                if self.wide_type(stmt.ctype):
+                    raise CompileError("32-bit arrays are not yet supported")
                 self.local_arrays[base] = size
                 self.local_types[base] = stmt.ctype
                 for i in range(size):
@@ -1520,9 +1560,13 @@ class CodeGen:
                 return
             self.declare_symbol(stmt.name, stmt.ctype, func)
             if stmt.init is not None:
-                self.expr(stmt.init, func)
-                self.emit(f"    SACL {self.symbol(stmt.name, func)}")
+                self.store_typed(self.symbol(stmt.name, func), stmt.ctype, stmt.init, func)
         elif isinstance(stmt, Assign):
+            if self.wide_type(self.expression_type(stmt.target)):
+                if not isinstance(stmt.target, Var):
+                    raise CompileError("32-bit indirect stores are not yet supported")
+                self.store_typed(self.symbol(stmt.target.name, func), self.expression_type(stmt.target), stmt.expr, func)
+                return
             if isinstance(stmt.target, Deref) or (isinstance(stmt.target, Index) and self.runtime_index(stmt.target)):
                 value = self.temp()
                 self.expr(stmt.expr, func)
@@ -1617,6 +1661,8 @@ class CodeGen:
 
     def expression_type(self, expr):
         if isinstance(expr, Num):
+            if expr.wide:
+                return CType("ulong" if expr.unsigned else "long")
             return CType("uint16_t" if expr.unsigned else "int")
         if isinstance(expr, Var):
             ctype = self.local_types.get(expr.name) or self.global_types.get(expr.name) or CType()
@@ -1651,16 +1697,24 @@ class CodeGen:
                 return left
             if left.pointer or right.pointer:
                 return left if left.pointer else right
+            if self.wide_type(left) or self.wide_type(right):
+                return CType("ulong" if "ulong" in (left.base, right.base) else "long")
             if left.base == "uint16_t" or right.base == "uint16_t":
                 return CType("uint16_t")
         return CType()
 
+    @staticmethod
+    def wide_type(ctype):
+        return not ctype.pointer and ctype.base in {"long", "ulong"}
+
     def is_unsigned(self, expr):
         ctype = self.expression_type(expr)
-        return not ctype.pointer and ctype.base == "uint16_t"
+        return not ctype.pointer and ctype.base in {"uint16_t", "ulong"}
 
     def expr(self, expr: Expr, func: str) -> None:
         self.emit_expr(expr, func)
+        if self.wide_type(self.expression_type(expr)):
+            return
         if self.is_unsigned(expr):
             self.emit("    ANDK 65535")
         elif isinstance(expr, CastExpr) and not expr.ctype.pointer and not expr.ctype.is_struct():
@@ -1671,6 +1725,11 @@ class CodeGen:
 
     def emit_expr(self, expr: Expr, func: str) -> None:
         if isinstance(expr, Num):
+            if expr.wide:
+                self.emit(f"    LALK {self.word(expr.value >> 16)}, 15")
+                self.emit("    SFL")
+                self.emit(f"    ORK {expr.value & 65535}")
+                return
             value = self.word(expr.value)
             if 0 <= value <= 255:
                 self.emit(f"    LACK {value}")
@@ -1680,8 +1739,14 @@ class CodeGen:
             if self.is_array(expr.name):
                 self.emit_address(expr, func)
             else:
-                self.emit(f"    LACL {self.symbol(expr.name, func)}")
+                sym = self.symbol(expr.name, func)
+                if self.wide_type(self.expression_type(expr)):
+                    self.load_wide(sym, sym + "__hi")
+                else:
+                    self.emit(f"    LACL {sym}")
         elif isinstance(expr, Index):
+            if self.wide_type(self.expression_type(expr)):
+                raise CompileError("32-bit indexed loads are not yet supported")
             if self.runtime_index(expr):
                 self.indirect_load(expr, func)
             else:
@@ -1689,8 +1754,12 @@ class CodeGen:
         elif isinstance(expr, Field):
             self.emit(f"    LACL {self.field_symbol(expr, func)}")
         elif isinstance(expr, AddressOf):
+            if self.wide_type(self.expression_type(expr.expr)):
+                raise CompileError("addresses of 32-bit objects are not yet supported")
             self.emit_address(expr.expr, func)
         elif isinstance(expr, Deref):
+            if self.wide_type(self.expression_type(expr)):
+                raise CompileError("32-bit indirect loads are not yet supported")
             self.indirect_load(expr, func)
         elif isinstance(expr, Call):
             if self.stack_frames and (expr.name not in self.defined_functions or expr.name == "main"):
@@ -2113,6 +2182,9 @@ class CodeGen:
             self.emit("    LACK 0" if expr.op == "&&" else "    LACK 1")
             self.emit(f"{done}:")
             return
+        if self.wide_type(self.expression_type(expr.left)) or self.wide_type(self.expression_type(expr.right)):
+            self.wide_binary(expr, func)
+            return
         unsigned = self.is_unsigned(expr.left) or self.is_unsigned(expr.right)
         left = self.temp()
         right = self.temp()
@@ -2150,6 +2222,87 @@ class CodeGen:
             self.compare(expr.op, left, right, unsigned)
         else:
             raise CompileError(f"unsupported operator {expr.op}")
+
+    def store_typed(self, sym, ctype, expr, func):
+        self.expr(expr, func)
+        self.emit(f"    SACL {sym}")
+        if self.wide_type(ctype):
+            self.emit(f"    SACH {sym}__hi")
+
+    def load_wide(self, low, high):
+        self.emit(f"    LAC {high}, 15")
+        self.emit("    SFL")
+        self.emit(f"    OR {low}")
+
+    def wide_parts(self, expr, func):
+        low, high = self.temp(), self.temp()
+        self.expr(expr, func)
+        self.emit(f"    SACL {low}")
+        self.emit(f"    SACH {high}")
+        return low, high
+
+    def wide_binary(self, expr, func):
+        op = expr.op
+        left_type, right_type = self.expression_type(expr.left), self.expression_type(expr.right)
+        unsigned = left_type.base == "ulong" or (op not in {"<<", ">>"} and right_type.base == "ulong")
+        if op in {"<<", ">>"} and not self.wide_type(left_type):
+            raise CompileError("32-bit shift count with 16-bit operand is not supported")
+        lo, hi = self.wide_parts(expr.left, func)
+        rl, rh = self.wide_parts(expr.right, func)
+        if op in {"+", "-"}:
+            self.load_wide(lo, hi)
+            self.emit(f"    {'ADD' if op == '+' else 'SUB'} {rh}, 15")
+            self.emit(f"    {'ADD' if op == '+' else 'SUB'} {rh}, 15")
+            self.emit(f"    {'ADDS' if op == '+' else 'SUBS'} {rl}")
+        elif op in {"&", "|", "^"}:
+            instr = {"&": "AND", "|": "OR", "^": "XOR"}[op]
+            for a, b in ((lo, rl), (hi, rh)):
+                self.emit(f"    ZALS {a}")
+                self.emit(f"    {instr} {b}")
+                self.emit(f"    SACL {a}")
+            self.load_wide(lo, hi)
+        elif op in {"<<", ">>"}:
+            count = self.temp()
+            loop, done = self.label("wide_shift"), self.label("wide_shift_done")
+            self.emit(f"    ZALS {rl}")
+            self.emit("    ANDK 31")
+            self.emit(f"    SACL {count}")
+            self.emit(f"{loop}:")
+            self.emit(f"    LAC {count}")
+            self.emit(f"    BZ {done}")
+            self.emit("    SUBK 1")
+            self.emit(f"    SACL {count}")
+            self.load_wide(lo, hi)
+            if unsigned and op == ">>":
+                self.emit("    RSXM")
+            self.emit("    SFL" if op == "<<" else "    SFR")
+            if unsigned and op == ">>":
+                self.emit("    SSXM")
+            self.emit(f"    SACL {lo}")
+            self.emit(f"    SACH {hi}")
+            self.emit(f"    B {loop}")
+            self.emit(f"{done}:")
+            self.load_wide(lo, hi)
+        elif op in {"==", "!=", "<", "<=", ">", ">="}:
+            high_diff, decide, yes, end = [self.label("wide_cmp") for _ in range(4)]
+            self.emit(f"    {'ZALS' if unsigned else 'LAC'} {hi}")
+            self.emit(f"    {'SUBS' if unsigned else 'SUB'} {rh}")
+            self.emit(f"    BNZ {high_diff}")
+            self.emit(f"    ZALS {lo}")
+            self.emit(f"    SUBS {rl}")
+            self.emit(f"    B {decide}")
+            self.emit(f"{high_diff}:")
+            self.emit(f"{decide}:")
+            branch = {"==": "BZ", "!=": "BNZ", "<": "BLZ", "<=": "BLEZ",
+                      ">": "BGZ", ">=": "BGEZ"}[op]
+            self.emit(f"    {branch} {yes}")
+            self.emit("    LACK 0")
+            self.emit(f"    B {end}")
+            self.emit(f"{yes}:")
+            self.emit("    LACK 1")
+            self.emit(f"{end}:")
+        else:
+            raise CompileError(f"32-bit operator {op} is not yet supported")
 
     def word_shift(self, op, left, right, unsigned):
         count = self.temp()
