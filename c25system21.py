@@ -34,6 +34,7 @@ def main(argv=None):
     ap.add_argument("--with-sdk", action="store_true")
     ap.add_argument("--with-string", action="store_true")
     ap.add_argument("--with-fixed", action="store_true")
+    ap.add_argument("--with-softfloat", action="store_true")
     ap.add_argument("--no-opt", action="store_true")
     args = ap.parse_args(argv)
     try:
@@ -52,6 +53,8 @@ def main(argv=None):
                     "-o", str(program), "--data-image", str(data), "--map", str(mapping)]
             if args.with_string:
                 cmd.append("--with-string")
+            if args.with_softfloat:
+                cmd.append("--with-softfloat")
             if not args.no_opt:
                 cmd.append("-O")
             for directory in args.I:
