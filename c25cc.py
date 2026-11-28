@@ -203,6 +203,7 @@ class Global:
     value: int | list[int]
     size: int
     ctype: CType
+    is_array: bool = False
 
 
 @dataclasses.dataclass
@@ -524,7 +525,9 @@ class Parser:
             else:
               
                 size = 1
+                is_array = False
                 if self.match("["):
+                    is_array = True
                     size_tok = self.expect("number")
                     size = int(size_tok.value.rstrip("uU"), 0)
                     if size <= 0:
@@ -545,7 +548,7 @@ class Parser:
 
                 self.expect(";")
                 
-                globals_.append(Global(name, value, size, ctype))
+                globals_.append(Global(name, value, size, ctype, is_array))
                 print("ADD GLOBAL:", name, ctype, value, size)
                 print("AFTER GLOBAL:", self.current().kind, self.current().value)
         return Program(globals_, funcs, prototypes, self.structs, dict(self.typedefs), return_types)
@@ -1157,6 +1160,7 @@ class CodeGen:
         self.globals = {g.name for g in program.globals}
         self.global_types = {g.name: g.ctype for g in program.globals}
         self.global_sizes = {g.name: g.size for g in program.globals}
+        self.global_arrays = {g.name for g in program.globals if g.is_array or g.size > 1}
         self.structs = program.structs
         self.return_types = program.return_types
         self.param_types = {**program.prototypes, **{f.name: f.params for f in program.functions}}
@@ -1193,11 +1197,15 @@ class CodeGen:
             values = g.value if isinstance(g.value, list) else [g.value]
 
             if self.wide_type(g.ctype):
-                if g.size != 1 or isinstance(g.value, list):
-                    raise CompileError("32-bit arrays are not yet supported")
-                v = values[0]
-                self.emit(f"{g.name}: .word {self.word(v)}")
-                self.emit(f"{g.name}__hi: .word {self.word(v >> 16)}")
+                if g.name in self.global_arrays:
+                    for i in range(g.size):
+                        v = values[i] if i < len(values) else 0
+                        self.emit(f"{g.name}_{2*i}: .word {self.word(v)}")
+                        self.emit(f"{g.name}_{2*i+1}: .word {self.word(v >> 16)}")
+                else:
+                    v = values[0]
+                    self.emit(f"{g.name}: .word {self.word(v)}")
+                    self.emit(f"{g.name}__hi: .word {self.word(v >> 16)}")
             elif g.ctype.is_struct() and g.ctype.pointer == 0:
                 fields = self.struct_fields(g.ctype)
 
@@ -1205,7 +1213,7 @@ class CodeGen:
                     v = values[i] if i < len(values) else 0
                     self.emit(f"{g.name}_{field}: .word {self.word(v)}")
 
-            elif g.size == 1:
+            elif g.name not in self.global_arrays:
                 v = values[0] if values else 0
                 self.emit(f"{g.name}: .word {self.word(v)}")
 
@@ -1213,8 +1221,13 @@ class CodeGen:
                 for i in range(g.size):
                     v = values[i] if i < len(values) else 0
                     self.emit(f"{g.name}_{i}: .word {self.word(v)}")
-        for sym in sorted(self.data_symbols, key=lambda n: tuple((0, int(p)) if p.isdigit() else (1, p) for p in re.split(r"(\d+)", n))):
+        ordered = sorted(self.data_symbols, key=lambda n: tuple((0, int(p)) if p.isdigit() else (1, p) for p in re.split(r"(\d+)", n)))
+        for sym in ordered:
+            if sym.endswith("__hi") and sym[:-4] in self.data_symbols:
+                continue
             self.emit(f"{sym}: .word 0")
+            if sym + "__hi" in self.data_symbols:
+                self.emit(f"{sym}__hi: .word 0")
         return "\n".join(self.lines) + "\n"
 
     def expand_dynamic_frames(self):
@@ -1227,7 +1240,11 @@ class CodeGen:
             rest = sorted(set(frame) - set(params),
                           key=lambda n: tuple((0, int(p)) if p.isdigit() else (1, p)
                                               for p in re.split(r"(\d+)", n)))
-            slots = params + rest
+            slots = params + [slot for slot in rest if not (slot.endswith("__hi") and slot[:-4] in rest)]
+            for slot in list(slots):
+                high = slot + "__hi"
+                if high in rest and high not in slots:
+                    slots.insert(slots.index(slot) + 1, high)
             if len(slots) + (0 if name == "main" else 2) > 256:
                 raise CompileError(f"frame for {name} exceeds software stack")
             layouts[name] = {slot: i for i, slot in enumerate(slots)}
@@ -1473,7 +1490,7 @@ class CodeGen:
         return f"{fn}_{member}"
 
     def is_array(self, name):
-        return name in self.local_arrays or (name not in self.local_types and self.global_sizes.get(name, 1) > 1)
+        return name in self.local_arrays or (name not in self.local_types and name in self.global_arrays)
 
     def runtime_index(self, expr):
         ctype = self.local_types.get(expr.name) or self.global_types.get(expr.name)
@@ -1488,6 +1505,8 @@ class CodeGen:
                 return
             idx = self.temp()
             self.expr(expr.index, func)
+            if self.wide_type(self.expression_type(expr)):
+                self.emit("    SFL")
             self.emit(f"    SACL {idx}")
             ctype = self.local_types.get(expr.name) or self.global_types.get(expr.name)
             if ctype and ctype.pointer:
@@ -1509,6 +1528,34 @@ class CodeGen:
         self.emit(f"    LAR AR0, {addr}")
         self.emit("    MAR *,AR0")
         self.emit("    LAC *")
+
+    def load_wide_indirect(self, expr, func):
+        addr, low = self.temp(), self.temp()
+        self.emit_address(expr, func)
+        self.emit(f"    SACL {addr}")
+        self.emit(f"    LAR AR0, {addr}")
+        self.emit("    MAR *,AR0")
+        self.emit("    LAC *")
+        self.emit(f"    SACL {low}")
+        self.emit("    MAR *,AR0")
+        self.emit("    MAR *+")
+        self.emit("    LAC *, 15")
+        self.emit("    SFL")
+        self.emit(f"    OR {low}")
+
+    def store_wide_indirect(self, target, expr, func):
+        low, high = self.wide_parts(expr, func)
+        addr = self.temp()
+        self.emit_address(target, func)
+        self.emit(f"    SACL {addr}")
+        self.emit(f"    LAR AR0, {addr}")
+        self.emit(f"    LAC {low}")
+        self.emit("    MAR *,AR0")
+        self.emit("    SACL *")
+        self.emit(f"    LAC {high}")
+        self.emit("    MAR *,AR0")
+        self.emit("    MAR *+")
+        self.emit("    SACL *")
 
     def address_symbol(self, expr: Expr, func) -> str:
         if isinstance(expr, Var) and expr.name in self.globals and self.global_sizes.get(expr.name, 1) > 1:
@@ -1565,11 +1612,9 @@ class CodeGen:
             if array_match:
                 base = array_match.group(1)
                 size = int(array_match.group(2))
-                if self.wide_type(stmt.ctype):
-                    raise CompileError("32-bit arrays are not yet supported")
                 self.local_arrays[base] = size
                 self.local_types[base] = stmt.ctype
-                for i in range(size):
+                for i in range(size * (2 if self.wide_type(stmt.ctype) else 1)):
                     self.data_symbols.add(f"{self.func_name(func)}_{base}_{i}")
                 return
             self.declare_symbol(stmt.name, stmt.ctype, func)
@@ -1577,9 +1622,10 @@ class CodeGen:
                 self.store_typed(self.symbol(stmt.name, func), stmt.ctype, stmt.init, func)
         elif isinstance(stmt, Assign):
             if self.wide_type(self.expression_type(stmt.target)):
-                if not isinstance(stmt.target, Var):
-                    raise CompileError("32-bit indirect stores are not yet supported")
-                self.store_typed(self.symbol(stmt.target.name, func), self.expression_type(stmt.target), stmt.expr, func)
+                if isinstance(stmt.target, Var):
+                    self.store_typed(self.symbol(stmt.target.name, func), self.expression_type(stmt.target), stmt.expr, func)
+                else:
+                    self.store_wide_indirect(stmt.target, stmt.expr, func)
                 return
             if isinstance(stmt.target, Deref) or (isinstance(stmt.target, Index) and self.runtime_index(stmt.target)):
                 value = self.temp()
@@ -1715,6 +1761,8 @@ class CodeGen:
             if expr.op in {"<<", ">>"}:
                 return left
             if left.pointer or right.pointer:
+                if left.pointer and right.pointer and expr.op == "-":
+                    return CType()
                 return left if left.pointer else right
             if self.wide_type(left) or self.wide_type(right):
                 return CType("ulong" if "ulong" in (left.base, right.base) else "long")
@@ -1765,21 +1813,20 @@ class CodeGen:
                     self.emit(f"    LACL {sym}")
         elif isinstance(expr, Index):
             if self.wide_type(self.expression_type(expr)):
-                raise CompileError("32-bit indexed loads are not yet supported")
-            if self.runtime_index(expr):
+                self.load_wide_indirect(expr, func)
+            elif self.runtime_index(expr):
                 self.indirect_load(expr, func)
             else:
                 self.emit(f"    LAC {self.index_symbol(expr, func)}")
         elif isinstance(expr, Field):
             self.emit(f"    LACL {self.field_symbol(expr, func)}")
         elif isinstance(expr, AddressOf):
-            if self.wide_type(self.expression_type(expr.expr)):
-                raise CompileError("addresses of 32-bit objects are not yet supported")
             self.emit_address(expr.expr, func)
         elif isinstance(expr, Deref):
             if self.wide_type(self.expression_type(expr)):
-                raise CompileError("32-bit indirect loads are not yet supported")
-            self.indirect_load(expr, func)
+                self.load_wide_indirect(expr, func)
+            else:
+                self.indirect_load(expr, func)
         elif isinstance(expr, Call):
             if self.stack_frames and (expr.name not in self.defined_functions or expr.name == "main"):
                 raise CompileError("stack frames support only calls to internal non-main functions")
@@ -2209,10 +2256,10 @@ class CodeGen:
         if self.wide_type(self.expression_type(expr.left)) or self.wide_type(self.expression_type(expr.right)):
             self.wide_binary(expr, func)
             return
-        for operand in (expr.left, expr.right):
-            t = self.expression_type(operand)
-            if t.pointer and t.base in {"long", "ulong"} and expr.op in {"+", "-"}:
-                raise CompileError("32-bit pointee arithmetic is not yet supported")
+        lt, rt = self.expression_type(expr.left), self.expression_type(expr.right)
+        if expr.op in {"+", "-"} and any(t.pointer == 1 and t.base in {"long", "ulong"} for t in (lt, rt)):
+            self.long_pointer_binary(expr, func, lt, rt)
+            return
         unsigned = self.is_unsigned(expr.left) or self.is_unsigned(expr.right)
         left = self.temp()
         right = self.temp()
@@ -2250,6 +2297,32 @@ class CodeGen:
             self.compare(expr.op, left, right, unsigned)
         else:
             raise CompileError(f"unsupported operator {expr.op}")
+
+    def long_pointer_binary(self, expr, func, lt, rt):
+        left, right = self.temp(), self.temp()
+        self.expr(expr.left, func)
+        self.emit(f"    SACL {left}")
+        self.expr(expr.right, func)
+        self.emit(f"    SACL {right}")
+        if lt.pointer and rt.pointer:
+            if expr.op != "-":
+                raise CompileError("cannot add pointers")
+            self.emit(f"    ZALS {left}")
+            self.emit(f"    SUBS {right}")
+            self.emit("    SFR")
+        elif lt.pointer:
+            self.emit(f"    LAC {right}")
+            self.emit("    SFL")
+            self.emit(f"    SACL {right}")
+            self.emit(f"    ZALS {left}")
+            self.emit(f"    {'ADD' if expr.op == '+' else 'SUB'} {right}")
+        else:
+            if expr.op != "+":
+                raise CompileError("cannot subtract pointer from integer")
+            self.emit(f"    LAC {left}")
+            self.emit("    SFL")
+            self.emit(f"    ADDS {right}")
+        self.emit("    ANDK 65535")
 
     def store_typed(self, sym, ctype, expr, func):
         self.expr(expr, func)
@@ -2568,14 +2641,16 @@ class CodeGen:
         idx = expr.index.value
 
         if expr.name in self.globals:
-            if self.global_sizes.get(expr.name, 1) > 1:
-                return f"{expr.name}_{idx}"
+            if self.is_array(expr.name):
+                ctype = self.global_types[expr.name]
+                return f"{expr.name}_{idx * (2 if self.wide_type(ctype) else 1)}"
             return expr.name
 
         if func is None:
             return f"{expr.name}_{idx}"
 
-        return f"{self.func_name(func)}_{expr.name}_{idx}"
+        ctype = self.local_types.get(expr.name, CType())
+        return f"{self.func_name(func)}_{expr.name}_{idx * (2 if self.wide_type(ctype) else 1)}"
 
     def logical(self, op: str, left: str, right: str) -> None:
         true = self.label("logic_true")
