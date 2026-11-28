@@ -11,4 +11,6 @@ unsigned c25_io_write(int port, unsigned value);
 #define s21_slave_render_word(value) c25_io_write(0,(value))
 #define s21_slave_render_status() c25_io_read(3)
 #define s21_slave_role() c25_io_read(15)
+int s21_slave_try_read(unsigned *word);
+int s21_slave_draw_quad(unsigned color, const int *xyz);
 #endif
