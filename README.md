@@ -275,7 +275,7 @@ images are big-endian; _start is the entry address. These addresses are
 mapped in MAME but are **not guaranteed free of existing firmware or host
 CPU accesses**. Use only an isolated homebrew/debug test setup and select
 unused regions. This is not a ROM replacement or a complete board boot path.
-The slave DSP has a different memory map and is not supported by this profile.
+The slave DSP has a different memory map and is supported by a separate experimental profile below.
 
 The C67 SDK adds constant-port IN/OUT intrinsics, shared RAM access macros,
 a zero-extended 24-bit point ROM read and a 13-word direct-quad submission
@@ -342,3 +342,43 @@ called routines, inline assembly or separately linked modules. --no-opt
 disables pruning in the profile. Image size is still checked, so a larger
 application may not fit the 16K-word C67 master program window. The
 generated images still require external loading and MAME/hardware testing.
+
+## MAME debugger smoke-test preparation
+
+Build the master smoke example and generate the debugger script:
+
+```sh
+python c25system21.py examples/system21_c67_smoke.c --program-base 0x8000 --data-base 0x9000 -o build/c67
+python c25mame.py prepare build/c67
+```
+
+Start a compatible C67 machine using MAME with -debug, with the image
+directory as its working directory (configure the ROM path separately).
+Only after the master DSP is runnable and the chosen addresses are safe
+for an isolated test, halt emulation and enter `source smoke.dbg` in the
+debugger. The generated script loads both images, sets PC and installs a
+breakpoint at the startup halt label; it deliberately does not resume.
+Check the loaded instructions and debugger output, then enter `g`.
+At the breakpoint, MAME saves the single result word to smoke_result.bin.
+Run `python c25mame.py verify build/c67` from the project root to check it
+against 0x002a. Use --symbol and --expected with prepare for another
+one-word result. Preparation removes stale dumps. No firmware or ROM file
+is modified. The script generation and result validation are unit tested;
+the actual debugger execution is not yet tested on MAME.
+
+## Experimental C67 slave profile
+
+```sh
+python c25system21.py examples/system21_c67_smoke.c --role slave --program-base 0x8000 --data-base 0x200 -o build/slave
+```
+
+Slave program RAM is 0x8000–0x8fff (4096 words). There is no external slave
+data RAM; the profile uses internal B0/B1 at 0x0200–0x03ff (512 words).
+B0 must already be configured as data RAM before loading an image that
+uses it. Check CNF in the emulator; the profile does not configure memory
+or reset lines. The master SDK is rejected on slave builds. Include
+system21_c67_slave.h for constant-port input, render output, status and
+role macros. Port protocols and slave scheduling remain experimental.
+The current c25mame.py smoke script targets the master only.
+
+Reference: https://github.com/mamedev/mame/blob/master/src/devices/cpu/tms320c2x/tms320c2x.cpp
