@@ -2923,6 +2923,7 @@ class C25Assembler:
         self.labels: dict[str, int] = {}
         self.data_labels: dict[str, int] = {}
         self.auto_data_words: list[str] = []
+        self.data_relocs: dict[str, tuple[str, str]] = {}
 
     def data_image(self):
         """Words for contiguous data RAM beginning at data_base, after assemble()."""
@@ -2943,6 +2944,8 @@ class C25Assembler:
             pc += self.width(parts)
             if pc > 65536:
                 raise CompileError("program exceeds 16-bit address space")
+        for label, (space, target) in self.data_relocs.items():
+            self.data_words[label] = self.program_addr(target) if space == "P" else self.data_addr(target)
         words: list[int] = []
         for _, parts in self.text:
             encoded = self.encode(parts)
@@ -2989,8 +2992,14 @@ class C25Assembler:
                     continue
                 if not label or not body_l.startswith(".word"):
                     raise CompileError(f"unsupported data line: {raw}")
-                value = int(body.split(None, 1)[1], 0) & 0xFFFF
+                operand = body.split(None, 1)[1].strip()
                 data_label = f"{struct_prefix}_{label}" if struct_prefix else label
+                reloc = re.fullmatch(r"([DP]):([A-Za-z_]\w*)", operand)
+                if reloc:
+                    self.data_relocs[data_label] = reloc.groups()
+                    value = 0
+                else:
+                    value = self.imm(operand) & 0xFFFF
                 if data_label in self.data_labels:
                     raise CompileError(f"duplicate data symbol {data_label}")
                 self.data_labels[data_label] = data_addr
@@ -3323,7 +3332,7 @@ def main(argv: list[str]) -> int:
             else:
                 sys.stdout.buffer.write(output)
             return 0
-    except CompileError as exc:
+    except (CompileError, ValueError, OSError) as exc:
         print(f"c25cc: error: {exc}", file=sys.stderr)
         return 1
     if args.output:
@@ -3334,4 +3343,6 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    # Avoid importing a second copy of CompileError when loading c25obj.
+    sys.modules.setdefault("c25cc", sys.modules[__name__])
     raise SystemExit(main(sys.argv[1:]))
