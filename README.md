@@ -419,3 +419,28 @@ Literal conversion uses Python binary64 then binary32 (rare double rounding
 is possible). Out-of-range float-to-integer casts follow the library policy
 rather than guaranteeing ANSI C behavior. No actual DSP/MAME execution is
 implied by passing the focused wordcode tests.
+
+## Temporary SSA and register allocation
+
+With `--stack-frames -O`, the backend builds a control-flow graph before
+frame lowering. Dominator sets, immediate dominators and dominance frontiers
+are computed per function. Compiler-generated, non-address-taken word
+temporaries receive SSA versions and Phi nodes at control-flow joins.
+A conservative constant lattice propagates known low-word constants and
+replaces selected loads of values 0..255 with LACK. Named objects, indirect
+memory and processor flags are not converted to SSA. Phi nodes are an
+analysis overlay: execution still uses the original temporary locations,
+and there is no general SSA-to-machine-code lowering or full SCCP.
+
+The subsequent liveness/interference pass assigns eligible temporaries
+to caller-clobbered AR4..AR7 or reuses noninterfering frame slots. Values
+live across calls spill to the software stack. Register values are moved
+through a reserved scratch word for accumulator operations.
+
+```sh
+python c25cc.py main.c --stack-frames -O --ssa-report ssa.json --allocation-report alloc.json -o program.bin
+```
+
+The JSON reports expose SSA versions, Phi inputs, dominators, frontiers,
+constant replacements, register assignments and frame sizes. Optimization
+is optional and does not imply full ANSI C or hardware validation.
