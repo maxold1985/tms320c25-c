@@ -2100,6 +2100,19 @@ class CodeGen:
         self.emit(f"    LACL {value}")
 
     def binary(self, expr: Binary, func: str) -> None:
+        if expr.op in {"&&", "||"}:
+            selected, done = self.label("logic_short"), self.label("logic_done")
+            branch = "BZ" if expr.op == "&&" else "BNZ"
+            self.expr(expr.left, func)
+            self.emit(f"    {branch} {selected}")
+            self.expr(expr.right, func)
+            self.emit(f"    {branch} {selected}")
+            self.emit("    LACK 1" if expr.op == "&&" else "    LACK 0")
+            self.emit(f"    B {done}")
+            self.emit(f"{selected}:")
+            self.emit("    LACK 0" if expr.op == "&&" else "    LACK 1")
+            self.emit(f"{done}:")
+            return
         unsigned = self.is_unsigned(expr.left) or self.is_unsigned(expr.right)
         left = self.temp()
         right = self.temp()
@@ -2133,8 +2146,6 @@ class CodeGen:
                 self.word_shift(expr.op, left, right, self.is_unsigned(expr.left))
             else:
                 self.shift_binary(expr.op, left, right)
-        elif expr.op in {"&&", "||"}:
-            self.logical(expr.op, left, right)
         elif expr.op in {"==", "!=", "<", "<=", ">", ">="}:
             self.compare(expr.op, left, right, unsigned)
         else:
