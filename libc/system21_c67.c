@@ -27,3 +27,26 @@ int s21_draw_quad(unsigned color, int *xyz) {
     c25_io_write(S21_C67_DRAW_COMMIT, 1U);
     return 1;
 }
+
+long s21_point_read_signed(unsigned long index) {
+    unsigned long v = s21_point_read(index);
+    if ((v & 0x00800000UL) != 0UL) v = v | 0xff000000UL;
+    return (long)v;
+}
+
+int s21_send_packet(unsigned shared_addr, const unsigned *payload, unsigned count) {
+    unsigned i = 0U;
+    volatile unsigned *dst;
+    if (count == 0U || count > 64U) return 0;
+    if (shared_addr <= 0x8000U) return 0;
+    if (shared_addr > 65534U-count) return 0;
+    dst = (volatile unsigned *)shared_addr;
+    dst[0] = count;
+    while (i < count) {
+        dst[i+1U] = payload[i];
+        i += 1U;
+    }
+    dst[count+1U] = 0xffffU;
+    c25_io_write(S21_C67_IDC_SOURCE, shared_addr & 0x7fffU);
+    return 1;
+}
