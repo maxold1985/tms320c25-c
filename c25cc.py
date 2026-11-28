@@ -2845,8 +2845,45 @@ class CodeGen:
         self.emit(f"{done}:")
 
 
-def compile_source(source: str, stack_frames: bool = False, optimize: bool = False, stack_words: int = 256) -> str:
-    asm = CodeGen(stack_frames=stack_frames, stack_words=stack_words).compile(Parser(tokenize(source)).parse())
+def reachable_program(program: Program) -> Program:
+    """Prune uncalled functions for closed-world C executables only."""
+    functions = {f.name: f for f in program.functions}
+    if "main" not in functions:
+        raise CompileError("function pruning requires main")
+    def calls(node):
+        if isinstance(node, Call):
+            yield node.name
+        if isinstance(node, InlineAsm):
+            raise CompileError("function pruning does not support inline assembly")
+        if dataclasses.is_dataclass(node):
+            for field in dataclasses.fields(node):
+                yield from calls(getattr(node, field.name))
+        elif isinstance(node, (tuple, list)):
+            for item in node:
+                yield from calls(item)
+        elif isinstance(node, dict):
+            for item in node.values():
+                yield from calls(item)
+    # Reject opaque assembly even in a function that would otherwise be removed.
+    edges = {name: set(calls(fn)) for name, fn in functions.items()}
+    live = set()
+    pending = ["main"]
+    while pending:
+        name = pending.pop()
+        if name in live or name not in functions:
+            continue
+        live.add(name)
+        pending.extend(edges[name] - live)
+    return dataclasses.replace(program, functions=[f for f in program.functions if f.name in live])
+
+
+def compile_source(source: str, stack_frames: bool = False, optimize: bool = False, stack_words: int = 256, gc_functions: bool = False) -> str:
+    program = Parser(tokenize(source)).parse()
+    if gc_functions:
+        if not stack_frames:
+            raise CompileError("function pruning requires --stack-frames")
+        program = reachable_program(program)
+    asm = CodeGen(stack_frames=stack_frames, stack_words=stack_words).compile(program)
     if optimize:
         from c25ir import MachineIR
         asm = MachineIR.parse(asm).optimize().assembly()
