@@ -11,8 +11,8 @@ def signed(value, bits):
     return value - (1 << bits) if value & (1 << (bits - 1)) else value
 
 
-def execute(source, limit=100000, optimize=False, io_read=None, io_write=None):
-    assembler = C25Assembler(compile_source(source, stack_frames=True, optimize=optimize),
+def execute(source, limit=100000, optimize=False, io_read=None, io_write=None, stack_words=256):
+    assembler = C25Assembler(compile_source(source, stack_frames=True, optimize=optimize, stack_words=stack_words),
                              data_base=0x1000)
     words, _ = assembler.assemble()
     memory = {assembler.data_labels[k]: v for k, v in assembler.data_words.items()}
