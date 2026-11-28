@@ -325,6 +325,21 @@ class ABIExecutionTests(unittest.TestCase):
         """)
         self.assertEqual(result, 42)
 
+    def test_long_arguments_and_return(self):
+        result, _ = execute("""
+            long sum(long a, long b, int c) { return a + b + c; }
+            unsigned long down(unsigned long n) {
+                if (n == 0UL) return 0x80000000UL;
+                return down(n - 1UL) + 1UL;
+            }
+            int main() {
+                if (sum(100000L, -200000L, 3) != -99997L) return 1;
+                if (down(10UL) != 0x8000000aUL) return 2;
+                return 42;
+            }
+        """)
+        self.assertEqual(result, 42)
+
     def test_opcode_reference(self):
         asm = """.text
 main:
