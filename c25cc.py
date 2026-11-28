@@ -496,7 +496,7 @@ class Parser:
         #structs: dict[str, StructDef] = {}
 
         while self.current().kind != "eof":
-            print("PARSE TOP:", self.current().kind, self.current().value)
+
             if self.match("typedef"):
                 name, ctype = self.typedef_definition_after_keyword()
                 self.typedefs[name] = ctype
@@ -563,8 +563,8 @@ class Parser:
                     if isinstance(value, list) and len(value) > size:
                         raise CompileError("too many array initializers")
                 globals_.append(Global(name, value, size, ctype, is_array))
-                print("ADD GLOBAL:", name, ctype, value, size)
-                print("AFTER GLOBAL:", self.current().kind, self.current().value)
+
+
         return Program(globals_, funcs, prototypes, self.structs, dict(self.typedefs), return_types)
         
     def array_bound(self):
@@ -1247,8 +1247,8 @@ class CodeGen:
         self.lines.append(line)
 
     def compile(self, program: Program) -> str:
-        print("GLOBALS:", [g.name for g in program.globals])
-        print("FUNCTIONS:", [f.name for f in program.functions])
+
+
         self.globals = {g.name for g in program.globals}
         self.global_types = {g.name: g.ctype for g in program.globals}
         self.global_sizes = {g.name: g.size for g in program.globals}
@@ -2782,12 +2782,12 @@ class CodeGen:
         self.emit(f"{done}:")
 
 
-def compile_source(source: str, stack_frames: bool = False) -> str:
-    tokens = tokenize(source) 
-    print("TOKENS:")
-    for t in tokens[:80]:
-        print(t.kind, t.value)
-    return CodeGen(stack_frames=stack_frames).compile(Parser(tokenize(source)).parse())
+def compile_source(source: str, stack_frames: bool = False, optimize: bool = False) -> str:
+    asm = CodeGen(stack_frames=stack_frames).compile(Parser(tokenize(source)).parse())
+    if optimize:
+        from c25ir import MachineIR
+        asm = MachineIR.parse(asm).optimize().assembly()
+    return asm
 
 
 def object_from_asm(name: str, asm: str) -> dict[str, object]:
@@ -2926,7 +2926,7 @@ class C25Assembler:
 
     def data_image(self):
         """Words for contiguous data RAM beginning at data_base, after assemble()."""
-        return [self.data_words[name] for name in sorted(self.data_labels, key=self.data_labels.get)]
+        return [self.data_words[name] for name in sorted(self.data_words, key=self.data_labels.get)]
 
     def assemble(self) -> tuple[list[int], dict[str, int]]:
         if not 0 <= self.data_base <= 65535:
@@ -3025,8 +3025,13 @@ class C25Assembler:
             return 2
         if op in LONG_IMM_OPS:
             return 2
-        if op in SINGLE_WORD_OPS or op in IMM8_OPS:
+        if op in SINGLE_WORD_OPS or op in IMM8_OPS or op in {"SPM", "FORT", "CMPR", "MPYK"}:
             return 1
+        if op in {"IN", "OUT", "BIT", "MAC", "MACD", "BLKP", "BLKD"}:
+            if len(parts) < 3:
+                return 1
+            idx = 2 if op in {"MAC", "MACD", "BLKP", "BLKD"} else 1
+            return (1 if parts[idx].startswith("*") else 2) + (1 if idx == 2 else 0)
         if op in SHIFTED_DIRECT_OPS or op in DIRECT_OPS:
             if parts[1].startswith("*"):
                 return 1
@@ -3063,17 +3068,32 @@ class C25Assembler:
                 return [LONG_IMM_OPS[op] | (self.ar(parts[1]) << 8), self.value(parts[2]) & 0xFFFF]
             shift = self.imm(parts[2]) & 0xF if len(parts) >= 3 else 0
             return [LONG_IMM_OPS[op] | (shift << 8), self.value(parts[1]) & 0xFFFF]
-        if op == "IN":
+        if op in {"SPM", "FORT", "CMPR", "MPYK"}:
+            value = self.imm(parts[1])
+            ranges = {"SPM": (0, 3, 0xCE08), "FORT": (0, 1, 0xCE0E),
+                      "CMPR": (0, 3, 0xCE50), "MPYK": (-4096, 4095, 0xA000)}
+            lo, hi, base = ranges[op]
+            if not lo <= value <= hi:
+                raise CompileError(f"{op} immediate out of range")
+            return [base | (value & (0x1FFF if op == "MPYK" else 3))]
+        if op in {"IN", "OUT"}:
+            base = 0x8000 if op == "IN" else 0xE000
             if len(parts) == 2:
-                return [0x8000 | (self.port(parts[1]) << 8)]
-            raise CompileError("IN syntax: IN port")
-        if op == "OUT":
-            port = self.port(parts[1] if len(parts) == 2 else parts[2])
-            if len(parts) == 2:
-                return [0xE000 | (port << 8)]
-            if len(parts) == 3 and parts[1].startswith("*"):
-                return [0xE000 | (port << 8) | self.indirect_mode(parts[1].upper())]
-            raise CompileError("OUT syntax: OUT port or OUT *, port")
+                return [base | (self.port(parts[1]) << 8)]
+            if len(parts) in (3, 4):
+                return self.direct(base | (self.port(parts[2]) << 8), parts[1],
+                                   parts[3] if len(parts) == 4 else None)
+            raise CompileError(f"{op} syntax: {op} data, port[, ARn]")
+        if op == "BIT":
+            bit = self.imm(parts[2])
+            if not 0 <= bit <= 15:
+                raise CompileError("BIT index out of range")
+            return self.direct(0x9000 | (bit << 8), parts[1],
+                               parts[3] if len(parts) > 3 else None)
+        if op in {"MAC", "MACD", "BLKP", "BLKD"}:
+            base = {"MAC": 0x5D00, "MACD": 0x5C00, "BLKP": 0xFC00, "BLKD": 0xFD00}[op]
+            source = self.value(parts[1]) if op == "BLKD" else self.program_addr(parts[1])
+            return self.direct(base, parts[2], parts[3] if len(parts) > 3 else None) + [source & 65535]
         if op in SHIFTED_DIRECT_OPS:
             shift = 0
             next_ar = None
@@ -3172,6 +3192,11 @@ class C25Assembler:
         return self.data_labels[sym]
 
     def program_addr(self, sym: str) -> int:
+        if self.is_immediate(sym):
+            value = self.imm(sym)
+            if not 0 <= value <= 65535:
+                raise CompileError("program address out of range")
+            return value
         if sym not in self.labels:
             raise CompileError(f"unknown program label {sym}")
         return self.labels[sym] & 0xFFFF
@@ -3192,7 +3217,10 @@ class C25Assembler:
     def value(self, value: str) -> int:
         if value in self.data_labels:
             return self.data_addr(value)
-        return self.imm(value)
+        try:
+            return self.imm(value)
+        except ValueError:
+            raise CompileError(f"unknown data symbol {value}") from None
 
     def ar(self, value: str) -> int:
         reg = value.upper()
@@ -3235,15 +3263,17 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="Compile a practical C subset to TMS320C25 assembly, object, or binary.")
     ap.add_argument("input", type=Path, help="input .c file")
     ap.add_argument("-o", "--output", type=Path, help="output assembly file")
-    ap.add_argument("--emit", choices=("asm", "obj", "bin"), help="output kind; defaults from extension")
+    ap.add_argument("--emit", choices=("asm", "obj", "bin", "ir"), help="output kind; defaults from extension")
     ap.add_argument("--endian", choices=("big", "little"), default="big", help="16-bit word byte order for --emit bin")
     ap.add_argument("--data-base", type=lambda s: int(s, 0), default=0, help="first data-memory address for variables")
     ap.add_argument("--map", type=Path, help="write symbol map for binary output")
     ap.add_argument("--data-image", type=Path, help="write initialized data-memory words separately")
     ap.add_argument("--stack-frames", action="store_true", help="experimental AR2-relative software stack ABI")
+    ap.add_argument("-O", "-O1", dest="optimize", action="store_true", help="conservative machine IR optimization")
+    ap.add_argument("--obj-v2", action="store_true", help="emit binary relocatable JSON object")
     args = ap.parse_args(argv)
     try:
-        asm = compile_source(args.input.read_text(encoding="utf-8"), stack_frames=args.stack_frames)
+        asm = compile_source(args.input.read_text(encoding="utf-8"), stack_frames=args.stack_frames, optimize=args.optimize)
         if args.emit:
             emit = args.emit
         elif args.output and args.output.suffix.lower() == ".bin":
@@ -3254,8 +3284,20 @@ def main(argv: list[str]) -> int:
             emit = "asm"
         if args.data_image and emit != "bin":
             raise CompileError("--data-image requires binary output")
+        if emit == "ir":
+            from c25ir import MachineIR
+            obj = json.dumps(MachineIR.parse(asm).export(), indent=2)
+            if args.output:
+                args.output.write_text(obj + "\n", encoding="utf-8")
+            else:
+                print(obj)
+            return 0
         if emit == "obj":
-            obj = json.dumps(object_from_asm(args.input.stem, asm), indent=2)
+            if args.obj_v2:
+                from c25obj import build_object
+                obj = json.dumps(build_object(args.input.stem, asm), indent=2)
+            else:
+                obj = json.dumps(object_from_asm(args.input.stem, asm), indent=2)
             if args.output:
                 args.output.write_text(obj + "\n", encoding="utf-8")
             else:
