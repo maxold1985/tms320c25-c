@@ -643,3 +643,53 @@ startup sets SP itself. Addresses are bytes; DSP linker addresses remain
 words. This replaces running firmware in a controlled MAME session,
 and does not initialize the whole board, palettize graphics, or boot from
 reset. The original 68000/DSP firmware may conflict with injected code.
+
+### Coordinated M68000 / C67 startup (warm MAME injection)
+
+The M68000 examples now coordinate the cube pipeline through a custom
+homebrew mailbox. This is **not** the original C67 ROM boot protocol.
+The native C148 sub-CPU reset control (word write at 0x1e4000, low bit
+0=assert/1=release) is exposed as s21_subcpu_reset() in system21_m68k.h;
+it is deliberately not called in warm injection mode because it resets
+both DSPs and the slave 68000, destroying the injected PCs. The C67
+program RAM and slave local data RAM are not directly accessible to the
+68000 through the shared RAM window. The original ROM upload protocol is
+not implemented by this example.
+
+Build both 68000 binaries with the commands above, then:
+
+```sh
+python c25system21.py examples/system21_cube_host_master.c --role master --with-sdk --stack-words 512 -o build/master
+python c25system21.py examples/system21_cube_slave.c --role slave --with-sdk --stack-words 256 -o build/slave
+```
+
+The ordinary system21_cube_master.c remains usable without a host handshake.
+The special host-master example waits for GO before transmitting the cube.
+
+After the original C67 game has booted, use the MAME Lua console in an
+isolated session with active, non-reset CPUs and clean IDC/render FIFOs:
+
+```lua
+S21_ROOT = "C:/path/to/tms320c25-c"
+dofile(S21_ROOT .. "/mame/system21_host_boot.lua")
+emu.unpause()
+-- After giving the CPUs time to execute:
+emu.pause()
+s21_boot_status()
+```
+
+The script loads both M68000 and both C67 images, checks the real shared
+memory mapping, clears the custom mailbox and sets entry registers.
+It is fixed to the default linker bases; it is not a generic ELF loader.
+Expected mailbox values:
+- CPU shared 0x90fff0 = 0x5321 (master request)
+- CPU shared 0x90fff2 = 0x6800 (slave acknowledgment)
+- CPU DSP-shared 0x20ffe0 = 0xc067 (GO), also DSP data word 0xfff0.
+
+The master DSP then sends the geometry via IDC to DSP slave 0.
+The three unused slaves are disabled by the stock MAME driver.
+This reserves mailbox addresses outside the linked images but cannot
+guarantee the original firmware is not using them. All waits are bounded.
+Timeouts require reloading in a clean session. This does not provide
+cold ROM boot, a verified C67 upload handshake, palette/frame swap
+or real hardware timing. The Lua script has not been run on MAME here.
