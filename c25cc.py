@@ -1268,6 +1268,7 @@ class CodeGen:
     def __init__(self, stack_frames: bool = False, stack_words: int = 256, optimize: bool = False):
         self.optimize = optimize
         self.allocation_report = {}
+        self.ssa_report = {}
         if not 256 <= stack_words <= 32767:
             raise CompileError('software stack must contain 256..32767 words')
         self.stack_frames = stack_frames
@@ -1401,6 +1402,7 @@ class CodeGen:
         bodies = {}
         if self.optimize:
             from c25alloc import TEMP, allocate, allocation_report
+            from c25ssa import propagate
             current = None
             for line in self.lines:
                 if line.startswith('.global '):
@@ -1420,6 +1422,9 @@ class CodeGen:
                     slots.insert(slots.index(slot) + 1, high)
             if self.optimize:
                 candidates = {slot for slot in slots if TEMP.fullmatch(slot)}
+                original = bodies[name]
+                bodies[name], ssa = propagate(original, candidates, self.frame_calls)
+                self.ssa_report[name] = ssa
                 assigned, spills, pinned = allocate(bodies[name], candidates, self.frame_calls)
                 fixed = [slot for slot in slots if slot not in assigned and slot not in spills]
                 layout = {slot: i for i, slot in enumerate(fixed)}
@@ -1473,9 +1478,14 @@ class CodeGen:
 
         result = []
         current = None
+        line_index = 0
         for line in self.lines:
             if line.startswith(".global "):
                 current = line.split()[1]
+                line_index = 0
+            if self.optimize and current in bodies:
+                line = bodies[current][line_index]
+                line_index += 1
             layout = layouts.get(current, {})
             regs = registers.get(current, {})
             size = frame_sizes.get(current, 0)
@@ -3015,8 +3025,8 @@ def reachable_program(program: Program, extra_edges=()) -> Program:
     return dataclasses.replace(program, functions=[f for f in program.functions if f.name in live])
 
 
-def compile_source(source: str, stack_frames: bool = False, optimize: bool = False, stack_words: int | None = None, gc_functions: bool = False, report: dict | None = None) -> str:
-    if report is not None and not (stack_frames and optimize):
+def compile_source(source: str, stack_frames: bool = False, optimize: bool = False, stack_words: int | None = None, gc_functions: bool = False, report: dict | None = None, ssa_report: dict | None = None) -> str:
+    if (report is not None or ssa_report is not None) and not (stack_frames and optimize):
         raise CompileError("allocation report requires --stack-frames and -O")
     tokens = tokenize(source)
     native_float = any(t.kind in {"float", "floatlit"} for t in tokens)
@@ -3048,6 +3058,8 @@ def compile_source(source: str, stack_frames: bool = False, optimize: bool = Fal
     asm = generator.compile(program)
     if report is not None:
         report.update({"format": "c25-allocation-v1", "functions": generator.allocation_report})
+    if ssa_report is not None:
+        ssa_report.update({"format": "c25-temporary-ssa-v1", "functions": generator.ssa_report})
     if optimize:
         from c25ir import MachineIR
         asm = MachineIR.parse(asm).optimize().assembly()
@@ -3544,12 +3556,16 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--stack-frames", action="store_true", help="experimental AR2-relative software stack ABI")
     ap.add_argument("--stack-words", type=int, default=None, help="software stack capacity in target words")
     ap.add_argument("-O", "-O1", dest="optimize", action="store_true", help="conservative machine IR optimization")
+    ap.add_argument("--ssa-report", type=Path, help="write per-function temporary SSA JSON")
     ap.add_argument("--allocation-report", type=Path, help="write register allocation diagnostics JSON")
     ap.add_argument("--obj-v2", action="store_true", help="emit binary relocatable JSON object")
     args = ap.parse_args(argv)
     try:
         report = {} if args.allocation_report else None
-        asm = compile_source(args.input.read_text(encoding="utf-8"), stack_frames=args.stack_frames, optimize=args.optimize, stack_words=args.stack_words, report=report)
+        ssa_report = {} if args.ssa_report else None
+        asm = compile_source(args.input.read_text(encoding="utf-8"), stack_frames=args.stack_frames, optimize=args.optimize, stack_words=args.stack_words, report=report, ssa_report=ssa_report)
+        if args.ssa_report:
+            args.ssa_report.write_text(json.dumps(ssa_report, indent=2) + "\n", encoding="utf-8")
         if args.allocation_report:
             args.allocation_report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         if args.emit:
