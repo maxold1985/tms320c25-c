@@ -30,8 +30,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("inputs", nargs="+", type=Path)
     ap.add_argument("--role", choices=("master", "slave"), default="master")
-    ap.add_argument("--program-base", required=True, type=lambda x: int(x, 0))
-    ap.add_argument("--data-base", required=True, type=lambda x: int(x, 0))
+    ap.add_argument("--program-base", type=lambda x: int(x, 0))
+    ap.add_argument("--data-base", type=lambda x: int(x, 0))
+    ap.add_argument("-T", "--script", "--linker-script", type=Path)
     ap.add_argument("-o", "--output-dir", required=True, type=Path)
     ap.add_argument("-I", action="append", default=[])
     ap.add_argument("--with-sdk", action="store_true")
@@ -46,6 +47,18 @@ def main(argv=None):
         pfirst, plast = (SLAVE_PROGRAM_FIRST, SLAVE_PROGRAM_LAST) if slave else (PROGRAM_FIRST, PROGRAM_LAST)
         dfirst, dlast = (SLAVE_DATA_FIRST, SLAVE_DATA_LAST) if slave else (DATA_FIRST, DATA_LAST)
 
+        if args.script:
+            from c25linkscript import read_script
+            script = read_script(args.script)
+            script.check_bases(args.program_base, args.data_base)
+            if script.entry not in (None, "_start"):
+                raise CompileError("C67 startup requires ENTRY(_start)")
+            args.program_base, args.data_base = script.program_base, script.data_base
+            for name, first, last in ((".text",pfirst,plast),(".data",dfirst,dlast)):
+                region = script.sections[name].region
+                validate_region(region.origin, region.length*2, first, last, name)
+        elif args.program_base is None or args.data_base is None:
+            raise CompileError("provide -T or both --program-base and --data-base")
         validate_region(args.program_base, 0, pfirst, plast, "program")
         validate_region(args.data_base, 0, dfirst, dlast, "data")
         with tempfile.TemporaryDirectory() as temp:
@@ -62,6 +75,8 @@ def main(argv=None):
             cmd += ["--stack-frames", "--startup", "--no-libc", "--program-base",
                     hex(args.program_base), "--data-base", hex(args.data_base),
                     "-o", str(program), "--data-image", str(data), "--map", str(mapping)]
+            if args.script:
+                cmd += ["-T", str(args.script.resolve())]
             if args.with_string:
                 cmd.append("--with-string")
             if args.with_softfloat:
@@ -86,6 +101,8 @@ def main(argv=None):
                         "data": {"file": "data.bin", "base": args.data_base, "words": dwords},
                         "requires_external_loader": True, "mame_execution_validated": False,
                         "requires_b0_data_mapping": slave and args.data_base < 0x0300}
+            if args.script:
+                manifest["linker_script"] = args.script.name
             args.output_dir.mkdir(parents=True, exist_ok=True)
             for f in (program, data, mapping):
                 (args.output_dir/f.name).write_bytes(f.read_bytes())
