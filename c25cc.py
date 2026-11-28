@@ -1265,7 +1265,8 @@ class Parser:
 
 
 class CodeGen:
-    def __init__(self, stack_frames: bool = False, stack_words: int = 256):
+    def __init__(self, stack_frames: bool = False, stack_words: int = 256, optimize: bool = False):
+        self.optimize = optimize
         if not 256 <= stack_words <= 32767:
             raise CompileError('software stack must contain 256..32767 words')
         self.stack_frames = stack_frames
@@ -1394,6 +1395,18 @@ class CodeGen:
         scratch = "__abi_frame_addr"
         self.data_symbols.update({scratch, "__abi_stack_base", "__abi_return_value", "__abi_return_hi"})
         layouts = {}
+        frame_sizes = {}
+        registers = {}
+        bodies = {}
+        if self.optimize:
+            from c25alloc import TEMP, allocate
+            current = None
+            for line in self.lines:
+                if line.startswith('.global '):
+                    current = line.split()[1]
+                    bodies[current] = []
+                if current is not None:
+                    bodies[current].append(line)
         for name, frame in self.frames.items():
             params = [f"{name}_{p}" for p in self.function_params[name]]
             rest = sorted(set(frame) - set(params),
@@ -1404,16 +1417,31 @@ class CodeGen:
                 high = slot + "__hi"
                 if high in rest and high not in slots:
                     slots.insert(slots.index(slot) + 1, high)
-            if len(slots) + (0 if name == "main" else 2) > 256:
+            if self.optimize:
+                candidates = {slot for slot in slots if TEMP.fullmatch(slot)}
+                assigned, spills, pinned = allocate(bodies[name], candidates, self.frame_calls)
+                fixed = [slot for slot in slots if slot not in assigned and slot not in spills]
+                layout = {slot: i for i, slot in enumerate(fixed)}
+                layout.update({slot: len(fixed) + color for slot, color in spills.items()})
+                size = len(fixed) + max(spills.values(), default=-1) + 1
+                registers[name] = assigned
+                if assigned:
+                    self.data_symbols.add("__abi_reg_word")
+            else:
+                layout = {slot: i for i, slot in enumerate(slots)}
+                size = len(slots)
+                registers[name] = {}
+            if size + (0 if name == "main" else 2) > 256:
                 raise CompileError(f"frame for {name} exceeds software stack")
-            layouts[name] = {slot: i for i, slot in enumerate(slots)}
+            layouts[name] = layout
+            frame_sizes[name] = size
             self.data_symbols.difference_update(slots)
 
         def address(offset):
             return [f"    SAR AR2, {scratch}", f"    LAR AR3, {scratch}",
                     "    MAR *,AR3"] + ([f"    ADRK {offset}"] if offset else [])
 
-        def rewrite(line, layout):
+        def rewrite(line, layout, regs):
             parts = re.split(r"[\s,]+", line.strip())
             if not parts or parts[0] not in {"LAC", "LACL", "LALK", "SACL", "SACH",
                                                "ADD", "SUB", "AND", "OR", "XOR",
@@ -1421,6 +1449,14 @@ class CodeGen:
                 return [line]
             op = parts[0]
             index = 2 if op in {"LAR", "SAR"} else 1
+            if len(parts) > index and parts[index] in regs:
+                from c25alloc import WRITES
+                reg = regs[parts[index]]
+                parts[index] = "__abi_reg_word"
+                instr = "    " + parts[0] + " " + ", ".join(parts[1:])
+                if op in WRITES:
+                    return [instr, f"    LAR {reg}, __abi_reg_word"]
+                return [f"    SAR {reg}, __abi_reg_word", instr]
             if len(parts) <= index or parts[index] not in layout:
                 # Ordinary pointer accesses in the original lowering use AR0.
                 if len(parts) > 1 and parts[1] == "*":
@@ -1438,6 +1474,8 @@ class CodeGen:
             if line.startswith(".global "):
                 current = line.split()[1]
             layout = layouts.get(current, {})
+            regs = registers.get(current, {})
+            size = frame_sizes.get(current, 0)
             if line == "; __abi_enter":
                 nargs = len(self.function_params[current])
                 if current == "main":
@@ -1451,21 +1489,21 @@ class CodeGen:
                     result.extend([f"    SAR AR1, {scratch}", f"    LAR AR3, {scratch}",
                                    "    MAR *,AR3"] + ["    MAR *-"] * nargs +
                                   [f"    SAR AR3, {scratch}", f"    LAR AR2, {scratch}"])
-                result.extend(["    MAR *,AR1"] + ([f"    ADRK {len(layout) - nargs}"] if len(layout) != nargs and len(layout) - nargs < 256 else ["    MAR *+"] * (len(layout) - nargs)))
+                result.extend(["    MAR *,AR1"] + ([f"    ADRK {size - nargs}"] if size != nargs and size - nargs < 256 else ["    MAR *+"] * (size - nargs)))
                 if current != "main":
                     result.extend(["    POP", "    MAR *,AR1", "    SACL *+"])
                 continue
             match = re.fullmatch(r"; __abi_call_(\d+)", line)
             if match:
                 caller, callee, params, args = self.frame_calls[int(match.group(1))]
-                needed = len(layouts[callee]) + 2
+                needed = frame_sizes[callee] + 2
                 result.extend([f"    SAR AR1, {scratch}", f"    ZALS {scratch}",
                                "    SUBS __abi_stack_base", "    BLZ __abi_stack_overflow",
                                f"    SBLK {self.stack_words - needed}", "    BGZ __abi_stack_overflow",
                                f"    SAR AR2, {scratch}", f"    LACL {scratch}",
                                "    MAR *,AR1", "    SACL *+"])
                 for slot in args:
-                    result.extend(rewrite(f"    LACL {slot}", layouts[caller]))
+                    result.extend(rewrite(f"    LACL {slot}", layouts[caller], registers[caller]))
                     result.extend(["    MAR *,AR1", "    SACL *+"])
                 result.append(f"    CALL {callee}")
                 continue
@@ -1475,7 +1513,7 @@ class CodeGen:
                     result.append("    SACL __abi_return_value")
                     if wide_return:
                         result.append("    SACH __abi_return_hi")
-                    result.extend(address(len(layout)))
+                    result.extend(address(size))
                     result.extend(["    LAC *", "    PUSH"])
                 result.extend([f"    SAR AR2, {scratch}", f"    LAR AR1, {scratch}"])
                 if current != "main":
@@ -1486,7 +1524,7 @@ class CodeGen:
                         result.append("    LACL __abi_return_value")
                 result.append("    RET")
                 continue
-            result.extend(rewrite(line, layout))
+            result.extend(rewrite(line, layout, regs))
         result.extend(["__abi_stack_overflow:", "    DINT", "    B __abi_stack_overflow"])
         self.lines = result
 
@@ -2997,11 +3035,11 @@ def compile_source(source: str, stack_frames: bool = False, optimize: bool = Fal
             raise CompileError("function pruning requires --stack-frames")
         edges = []
         if native_float:
-            probe = CodeGen(stack_frames=True, stack_words=stack_words)
+            probe = CodeGen(stack_frames=True, stack_words=stack_words, optimize=optimize)
             probe.compile(program)
             edges = [(caller, callee) for caller, callee, _, _ in probe.frame_calls]
         program = reachable_program(program, edges)
-    asm = CodeGen(stack_frames=stack_frames, stack_words=stack_words).compile(program)
+    asm = CodeGen(stack_frames=stack_frames, stack_words=stack_words, optimize=optimize).compile(program)
     if optimize:
         from c25ir import MachineIR
         asm = MachineIR.parse(asm).optimize().assembly()
