@@ -13,12 +13,13 @@ import argparse
 import dataclasses
 import json
 import re
+import struct
 import sys
 from pathlib import Path
 
 
 KEYWORDS = { "int", "return", "if", "else", "while", "for", "do", "break", "continue", "struct", "typedef", "volatile", "const", "void",
-            "uint16_t","int16_t", "sizeof", "char", "short", "signed", "unsigned", "long", "enum", "union",}
+            "uint16_t","int16_t", "sizeof", "char", "short", "signed", "unsigned", "long", "enum", "union", "float",}
 C25_REGS = {f"AR{i}": i for i in range(8)}
 C25_PORTS = {f"PA{digit}": value for value, digit in enumerate("0123456789ABCDEF")}
 C25_MMR = {
@@ -58,6 +59,7 @@ TOKEN_RE = re.compile(
   | (?P<comment>//[^\n]*|/\*.*?\*/)
   | (?P<charlit>'(?:\\.|[^'\\\n])*')
   | (?P<string>"(?:\\.|[^"\\])*")
+  | (?P<floatlit>(?:(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)[fF]?)
   | (?P<number>(?:0[xX][0-9a-fA-F]+|\d+)(?:[uU][lL]?|[lL][uU]?)?)
   | (?P<ident>[A-Za-z_][A-Za-z0-9_]*)
   | (?P<op>\|\||&&|->|==|!=|<=|>=|\+=|-=|\*=|/=|%=|<<|>>|[+\-*/%<>=!;:,.(){}\[\]&|^])
@@ -92,6 +94,8 @@ def tokenize(source: str) -> list[Token]:
             tokens.append(Token("number", str(decode_char(value)), line, col))
         elif kind == "string":
             tokens.append(Token("string", decode_c_string(value), line, col))
+        elif kind == "floatlit":
+            tokens.append(Token("floatlit", value, line, col))
         elif kind == "number":
             tokens.append(Token("number", value, line, col))
         elif kind == "ident":
@@ -316,6 +320,16 @@ class Num(Expr):
 
 
 @dataclasses.dataclass
+class FloatLiteral(Expr):
+    bits: int
+
+
+@dataclasses.dataclass
+class RawFloatBits(Expr):
+    expr: Expr
+
+
+@dataclasses.dataclass
 class StringLiteral(Expr):
     value: str
 
@@ -364,6 +378,13 @@ class AddressOf(Expr):
 @dataclasses.dataclass
 class Deref(Expr):
     expr: Expr
+
+
+def float_bits(value):
+    try:
+        return int.from_bytes(struct.pack(">f", value), "big")
+    except OverflowError:
+        raise CompileError("floating constant outside binary32 range") from None
 
 
 class Parser:
@@ -454,7 +475,7 @@ class Parser:
         self.typedefs[alias] = base_type
 
     def is_const_init(self, expr: Expr) -> bool:
-        if isinstance(expr, Num):
+        if isinstance(expr, (Num, FloatLiteral)):
             return True
 
         if isinstance(expr, Unary) and expr.op in {"+", "-"}:
@@ -463,6 +484,13 @@ class Parser:
             return self.is_const_init(expr.expr)
 
         raise CompileError("global initializer must be constant")
+    def float_initializer(self, expr):
+        if isinstance(expr, FloatLiteral):
+            return expr.bits
+        if isinstance(expr, Unary) and expr.op in {"+", "-"}:
+            return self.float_initializer(expr.expr) ^ (0x80000000 if expr.op == "-" else 0)
+        return float_bits(self.eval_const(expr))
+
     def eval_const(self, expr: Expr) -> int:
         if isinstance(expr, Num):
             return expr.value
@@ -478,7 +506,7 @@ class Parser:
         if ctype.pointer:
             return 1
 
-        if ctype.base in ("long", "ulong"):
+        if ctype.base in ("long", "ulong", "float"):
             return 2
         if ctype.base in ("int", "uint16_t", "int16_t", "char", "short"):
             return 1
@@ -552,7 +580,7 @@ class Parser:
 
                 if self.match("="):
                     if self.current().kind == "{":
-                        value = self.initializer_list()
+                        value = self.initializer_list(ctype if ctype.base == "float" and not ctype.pointer else None)
                     elif is_array and self.current().kind == "string":
                         value = self.string_initializer(ctype, size)
                     else:
@@ -560,7 +588,7 @@ class Parser:
                         if not self.is_const_init(init_expr):
                             cur = self.current()
                             raise CompileError(f"{cur.line}:{cur.col}: global initializer must be constant")
-                        value = self.eval_const(init_expr)
+                        value = self.float_initializer(init_expr) if ctype.base == "float" and not ctype.pointer else self.eval_const(init_expr)
 
                 self.expect(";")
                 if is_array:
@@ -603,17 +631,17 @@ class Parser:
             text += tok.value
         return StringLiteral(text)
 
-    def initializer_list(self) -> list[int]:
+    def initializer_list(self, float_type=None) -> list[int]:
         values: list[int] = []
 
         self.expect("{")
 
         while not self.match("}"):
             if self.current().kind == "{":
-                values.extend(self.initializer_list())
+                values.extend(self.initializer_list(float_type))
             else:
                 expr = self.expr()
-                values.append(self.eval_const(expr))
+                values.append(self.float_initializer(expr) if float_type else self.eval_const(expr))
 
             self.match(",")
 
@@ -768,6 +796,7 @@ class Parser:
                 "signed",
                 "unsigned",
                 "long",
+                "float",
                 "enum",
                 "union",
                 "uint16_t",
@@ -784,6 +813,7 @@ class Parser:
                 "signed",
                 "unsigned",
                 "long",
+                "float",
                 "enum",
                 "union",
                 "uint16_t",
@@ -832,6 +862,9 @@ class Parser:
             else:
                 self.match("int")
                 base = "int"
+        elif tok.kind == "float":
+            self.i += 1
+            base = "float"
         elif tok.kind == "long":
             self.i += 1
             self.match("int")
@@ -1163,6 +1196,8 @@ class Parser:
     def primary(self) -> Expr:
         if self.current().kind == "string":
             return self.string_literal()
+        if tok := self.match("floatlit"):
+            return FloatLiteral(float_bits(float(tok.value.rstrip("fF"))))
         if tok := self.match("number"):
             raw = tok.value.rstrip("uUlL")
             suffix = tok.value[len(raw):].lower()
@@ -1283,6 +1318,8 @@ class CodeGen:
             if any(self.wide_type(p.ctype) for ps in self.param_types.values() for p in ps):
                 raise CompileError("32-bit parameters require --stack-frames")
         for st in program.structs.values():
+            if any(f.ctype.base == "float" and not f.ctype.pointer for f in st.fields):
+                raise CompileError("float aggregate members are not yet supported")
             if any(self.wide_type(f.ctype) and f.array_size > 1 for f in st.fields):
                 raise CompileError("arrays of wide struct members are not yet supported")
         for g in program.globals:
@@ -1680,7 +1717,10 @@ class CodeGen:
         self.emit(f"    OR {low}")
 
     def store_wide_indirect(self, target, expr, func):
-        low, high = self.wide_parts(expr, func)
+        low, high = self.temp(), self.temp()
+        self.emit_as(expr, self.expression_type(target), func)
+        self.emit(f"    SACL {low}")
+        self.emit(f"    SACH {high}")
         addr = self.temp()
         self.emit_address(target, func)
         self.emit(f"    SACL {addr}")
@@ -1771,7 +1811,7 @@ class CodeGen:
                 return
             if isinstance(stmt.target, Deref) or (isinstance(stmt.target, Index) and self.runtime_index(stmt.target)):
                 value = self.temp()
-                self.expr(stmt.expr, func)
+                self.emit_as(stmt.expr, self.expression_type(stmt.target), func)
                 self.emit(f"    SACL {value}")
                 self.emit_address(stmt.target, func)
                 addr = self.temp()
@@ -1781,11 +1821,11 @@ class CodeGen:
                 self.emit(f"    LACL {value}")
                 self.emit("    SACL *")
                 return
-            self.expr(stmt.expr, func)
+            self.emit_as(stmt.expr, self.expression_type(stmt.target), func)
             self.emit(f"    SACL {self.lvalue_symbol(stmt.target, func)}")
         elif isinstance(stmt, Return):
-            self.expr(stmt.expr, func)
             result_type = self.return_types.get(self.func_name(func), CType())
+            self.emit_as(stmt.expr, result_type, func)
             if not self.wide_type(result_type) and self.wide_type(self.expression_type(stmt.expr)):
                 slot = self.temp()
                 self.emit(f"    SACL {slot}")
@@ -1794,7 +1834,7 @@ class CodeGen:
         elif isinstance(stmt, If):
             else_label = self.label("else")
             end_label = self.label("endif")
-            self.expr(stmt.cond, func)
+            self.truth_expr(stmt.cond, func)
             self.emit(f"    BZ {else_label}")
             self.statement(stmt.then_branch, func)
             self.emit(f"    B {end_label}")
@@ -1807,7 +1847,7 @@ class CodeGen:
             end = self.label("endwhile")
             self.loop_stack.append((start, end))
             self.emit(f"{start}:")
-            self.expr(stmt.cond, func)
+            self.truth_expr(stmt.cond, func)
             self.emit(f"    BZ {end}")
             self.statement(stmt.body, func)
             self.emit(f"    B {start}")
@@ -1822,7 +1862,7 @@ class CodeGen:
             self.loop_stack.append((post, end))
             self.emit(f"{start}:")
             if stmt.cond is not None:
-                self.expr(stmt.cond, func)
+                self.truth_expr(stmt.cond, func)
                 self.emit(f"    BZ {end}")
             self.statement(stmt.body, func)
             self.emit(f"{post}:")
@@ -1839,7 +1879,7 @@ class CodeGen:
             self.emit(f"{start}:")
             self.statement(stmt.body, func)
             self.emit(f"{test}:")
-            self.expr(stmt.cond, func)
+            self.truth_expr(stmt.cond, func)
             self.emit(f"    BNZ {start}")
             self.emit(f"{end}:")
             self.loop_stack.pop()
@@ -1867,6 +1907,10 @@ class CodeGen:
                 self.emit(f"    {line}")
 
     def expression_type(self, expr):
+        if isinstance(expr, FloatLiteral):
+            return CType("float")
+        if isinstance(expr, RawFloatBits):
+            return CType("ulong")
         if isinstance(expr, StringLiteral):
             return CType("char", 1, is_const=True)
         if isinstance(expr, Num):
@@ -1910,6 +1954,8 @@ class CodeGen:
                 if left.pointer and right.pointer and expr.op == "-":
                     return CType()
                 return left if left.pointer else right
+            if self.is_float_type(left) or self.is_float_type(right):
+                return CType("float")
             if self.wide_type(left) or self.wide_type(right):
                 return CType("ulong" if "ulong" in (left.base, right.base) else "long")
             if left.base == "uint16_t" or right.base == "uint16_t":
@@ -1917,12 +1963,41 @@ class CodeGen:
         return CType()
 
     @staticmethod
+    def is_float_type(ctype):
+        return not ctype.pointer and ctype.base == "float"
+
+    @staticmethod
     def wide_type(ctype):
-        return not ctype.pointer and ctype.base in {"long", "ulong"}
+        return not ctype.pointer and ctype.base in {"long", "ulong", "float"}
 
     def is_unsigned(self, expr):
         ctype = self.expression_type(expr)
         return not ctype.pointer and ctype.base in {"uint16_t", "ulong"}
+
+    def float_operand(self, expr):
+        t = self.expression_type(expr)
+        if self.is_float_type(t):
+            return RawFloatBits(expr)
+        if t.pointer or t.is_struct() or t.base == "void":
+            raise CompileError("invalid float conversion")
+        return Call("sf32_from_u32" if t.base == "ulong" else "sf32_from_i32", [expr])
+
+    def emit_as(self, expr, target, func):
+        source = self.expression_type(expr)
+        if self.is_float_type(target):
+            self.expr(self.float_operand(expr), func)
+        elif self.is_float_type(source):
+            if target.pointer or target.is_struct() or target.base == "void":
+                raise CompileError("invalid float conversion")
+            self.expr(Call("sf32_to_u32" if target.base in {"ulong", "uint16_t"} else "sf32_to_i32", [RawFloatBits(expr)]), func)
+        else:
+            self.expr(expr, func)
+
+    def truth_expr(self, expr, func):
+        if self.is_float_type(self.expression_type(expr)):
+            self.expr(Binary("&", RawFloatBits(expr), Num(0x7fffffff, True, True)), func)
+        else:
+            self.expr(expr, func)
 
     def expr(self, expr: Expr, func: str) -> None:
         self.emit_expr(expr, func)
@@ -1937,7 +2012,11 @@ class CodeGen:
             self.emit(f"    LAC {slot}")
 
     def emit_expr(self, expr: Expr, func: str) -> None:
-        if isinstance(expr, StringLiteral):
+        if isinstance(expr, FloatLiteral):
+            self.emit_expr(Num(expr.bits, True, True), func)
+        elif isinstance(expr, RawFloatBits):
+            self.expr(expr.expr, func)
+        elif isinstance(expr, StringLiteral):
             if any(ord(c) > 65535 for c in expr.value):
                 raise CompileError("character exceeds target word")
             name = self.string_pool.setdefault(expr.value, f"__strlit_{len(self.string_pool)}")
@@ -1996,7 +2075,7 @@ class CodeGen:
                 raise CompileError(f"{expr.name} expects {len(declared)} args, got {len(expr.args)}")
             args = []
             for arg, param in zip(expr.args, declared):
-                self.expr(arg, func)
+                self.emit_as(arg, param.ctype, func)
                 slot = self.temp()
                 self.emit(f"    SACL {slot}")
                 args.append(slot)
@@ -2015,7 +2094,13 @@ class CodeGen:
                     self.data_symbols.add(f"{expr.name}_{param}")
                 self.emit(f"    CALL {expr.name}")
         elif isinstance(expr, Unary):
-            self.expr(expr.expr, func)
+            if expr.op == "-" and self.is_float_type(self.expression_type(expr.expr)):
+                self.expr(Binary("^", RawFloatBits(expr.expr), Num(0x80000000, True, True)), func)
+                return
+            if expr.op == "!":
+                self.truth_expr(expr.expr, func)
+            else:
+                self.expr(expr.expr, func)
             if expr.op == "-":
                 self.emit("    NEG")
             elif expr.op == "!":
@@ -2030,7 +2115,7 @@ class CodeGen:
         elif isinstance(expr, Binary):
             self.binary(expr, func)
         elif isinstance(expr, CastExpr):
-            return self.expr(expr.expr,func)
+            return self.emit_as(expr.expr, expr.ctype, func)
       
            
         else:
@@ -2412,9 +2497,9 @@ class CodeGen:
         if expr.op in {"&&", "||"}:
             selected, done = self.label("logic_short"), self.label("logic_done")
             branch = "BZ" if expr.op == "&&" else "BNZ"
-            self.expr(expr.left, func)
+            self.truth_expr(expr.left, func)
             self.emit(f"    {branch} {selected}")
-            self.expr(expr.right, func)
+            self.truth_expr(expr.right, func)
             self.emit(f"    {branch} {selected}")
             self.emit("    LACK 1" if expr.op == "&&" else "    LACK 0")
             self.emit(f"    B {done}")
@@ -2422,11 +2507,21 @@ class CodeGen:
             self.emit("    LACK 0" if expr.op == "&&" else "    LACK 1")
             self.emit(f"{done}:")
             return
+        if self.is_float_type(self.expression_type(expr.left)) or self.is_float_type(self.expression_type(expr.right)):
+            args = [self.float_operand(expr.left), self.float_operand(expr.right)]
+            if expr.op in {"+", "-", "*", "/"}:
+                self.expr(Call({"+":"sf32_add", "-":"sf32_sub", "*":"sf32_mul", "/":"sf32_div"}[expr.op], args), func)
+            elif expr.op in {"==", "!=", "<", "<=", ">", ">="}:
+                args.append(Num(["==", "!=", "<", "<=", ">", ">="].index(expr.op)))
+                self.expr(Call("sf32_test", args), func)
+            else:
+                raise CompileError(f"invalid float operator {expr.op}")
+            return
         if self.wide_type(self.expression_type(expr.left)) or self.wide_type(self.expression_type(expr.right)):
             self.wide_binary(expr, func)
             return
         lt, rt = self.expression_type(expr.left), self.expression_type(expr.right)
-        if expr.op in {"+", "-"} and any(t.pointer == 1 and t.base in {"long", "ulong"} for t in (lt, rt)):
+        if expr.op in {"+", "-"} and any(t.pointer == 1 and t.base in {"long", "ulong", "float"} for t in (lt, rt)):
             self.long_pointer_binary(expr, func, lt, rt)
             return
         unsigned = self.is_unsigned(expr.left) or self.is_unsigned(expr.right)
@@ -2494,7 +2589,7 @@ class CodeGen:
         self.emit("    ANDK 65535")
 
     def store_typed(self, sym, ctype, expr, func):
-        self.expr(expr, func)
+        self.emit_as(expr, ctype, func)
         self.emit(f"    SACL {sym}")
         if self.wide_type(ctype):
             self.emit(f"    SACH {sym}__hi")
@@ -2845,7 +2940,7 @@ class CodeGen:
         self.emit(f"{done}:")
 
 
-def reachable_program(program: Program) -> Program:
+def reachable_program(program: Program, extra_edges=()) -> Program:
     """Prune uncalled functions for closed-world C executables only."""
     functions = {f.name: f for f in program.functions}
     if "main" not in functions:
@@ -2866,6 +2961,8 @@ def reachable_program(program: Program) -> Program:
                 yield from calls(item)
     # Reject opaque assembly even in a function that would otherwise be removed.
     edges = {name: set(calls(fn)) for name, fn in functions.items()}
+    for caller, callee in extra_edges:
+        edges.setdefault(caller, set()).add(callee)
     live = set()
     pending = ["main"]
     while pending:
@@ -2877,12 +2974,33 @@ def reachable_program(program: Program) -> Program:
     return dataclasses.replace(program, functions=[f for f in program.functions if f.name in live])
 
 
-def compile_source(source: str, stack_frames: bool = False, optimize: bool = False, stack_words: int = 256, gc_functions: bool = False) -> str:
-    program = Parser(tokenize(source)).parse()
+def compile_source(source: str, stack_frames: bool = False, optimize: bool = False, stack_words: int | None = None, gc_functions: bool = False) -> str:
+    tokens = tokenize(source)
+    native_float = any(t.kind in {"float", "floatlit"} for t in tokens)
+    if native_float and not stack_frames:
+        raise CompileError("native float requires --stack-frames")
+    if stack_words is None:
+        stack_words = 512 if native_float else 256
+    program = Parser(tokens).parse()
+    if native_float and not any(f.name == "sf32_add" for f in program.functions):
+        from c25cpp import Preprocessor
+        root = Path(__file__).resolve().parent
+        lib = Parser(tokenize(Preprocessor([root / "include"]).preprocess_file(root / "libc" / "c25softfloat.c"))).parse()
+        existing = {f.name for f in program.functions}
+        if existing.intersection(f.name for f in lib.functions):
+            raise CompileError("native float runtime symbol collision")
+        program.functions.extend(lib.functions)
+        program.prototypes.update(lib.prototypes)
+        program.return_types.update(lib.return_types)
     if gc_functions:
         if not stack_frames:
             raise CompileError("function pruning requires --stack-frames")
-        program = reachable_program(program)
+        edges = []
+        if native_float:
+            probe = CodeGen(stack_frames=True, stack_words=stack_words)
+            probe.compile(program)
+            edges = [(caller, callee) for caller, callee, _, _ in probe.frame_calls]
+        program = reachable_program(program, edges)
     asm = CodeGen(stack_frames=stack_frames, stack_words=stack_words).compile(program)
     if optimize:
         from c25ir import MachineIR
@@ -3378,7 +3496,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--map", type=Path, help="write symbol map for binary output")
     ap.add_argument("--data-image", type=Path, help="write initialized data-memory words separately")
     ap.add_argument("--stack-frames", action="store_true", help="experimental AR2-relative software stack ABI")
-    ap.add_argument("--stack-words", type=int, default=256, help="software stack capacity in target words")
+    ap.add_argument("--stack-words", type=int, default=None, help="software stack capacity in target words")
     ap.add_argument("-O", "-O1", dest="optimize", action="store_true", help="conservative machine IR optimization")
     ap.add_argument("--obj-v2", action="store_true", help="emit binary relocatable JSON object")
     args = ap.parse_args(argv)
