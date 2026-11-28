@@ -12,7 +12,7 @@ unsigned long s21_point_read(unsigned long index) {
 }
 
 /* MAME's C67 master direct-draw FIFO expects 1 color + 12 coordinate words.
-   xyz layout: z0,x0,y0,z1,x1,y1,z2,x2,y2,z3,x3,y3.
+   xyz layout: x0,y0,z0,x1,y1,z1,x2,y2,z2,x3,y3,z3.
    Only issue when the caller owns the device and the FIFO is clean. */
 int s21_draw_quad(unsigned color, int *xyz) {
     int i = 0;
