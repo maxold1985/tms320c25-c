@@ -443,6 +443,8 @@ class Parser:
         if isinstance(expr, Num):
             return True
 
+        if isinstance(expr, Unary) and expr.op in {"+", "-"}:
+            return self.is_const_init(expr.expr)
         if isinstance(expr, CastExpr):
             return self.is_const_init(expr.expr)
 
@@ -451,6 +453,9 @@ class Parser:
         if isinstance(expr, Num):
             return expr.value
 
+        if isinstance(expr, Unary) and expr.op in {"+", "-"}:
+            value = self.eval_const(expr.expr)
+            return -value if expr.op == "-" else value
         if isinstance(expr, CastExpr):
             return self.eval_const(expr.expr)
 
@@ -1236,7 +1241,7 @@ class CodeGen:
             parts = re.split(r"[\s,]+", line.strip())
             if not parts or parts[0] not in {"LAC", "LACL", "LALK", "SACL", "SACH",
                                                "ADD", "SUB", "AND", "OR", "XOR",
-                                               "MPY", "LT", "LAR", "SAR", "ZALS", "SUBS", "ADDS"}:
+                                               "MPY", "MPYU", "LT", "LAR", "SAR", "ZALS", "SUBS", "ADDS"}:
                 return [line]
             op = parts[0]
             index = 2 if op in {"LAR", "SAR"} else 1
@@ -2204,6 +2209,10 @@ class CodeGen:
         if self.wide_type(self.expression_type(expr.left)) or self.wide_type(self.expression_type(expr.right)):
             self.wide_binary(expr, func)
             return
+        for operand in (expr.left, expr.right):
+            t = self.expression_type(operand)
+            if t.pointer and t.base in {"long", "ulong"} and expr.op in {"+", "-"}:
+                raise CompileError("32-bit pointee arithmetic is not yet supported")
         unsigned = self.is_unsigned(expr.left) or self.is_unsigned(expr.right)
         left = self.temp()
         right = self.temp()
@@ -2273,6 +2282,21 @@ class CodeGen:
             self.emit(f"    {'ADD' if op == '+' else 'SUB'} {rh}, 15")
             self.emit(f"    {'ADD' if op == '+' else 'SUB'} {rh}, 15")
             self.emit(f"    {'ADDS' if op == '+' else 'SUBS'} {rl}")
+        elif op == "*":
+            # Product modulo 2**32: low*low plus the two cross-products.
+            out_lo, out_hi = self.temp(), self.temp()
+            self.emit(f"    LT {lo}")
+            self.emit(f"    MPYU {rl}")
+            self.emit("    PAC")
+            self.emit(f"    SACL {out_lo}")
+            self.emit(f"    SACH {out_hi}")
+            for a, b in ((hi, rl), (lo, rh)):
+                self.emit(f"    LT {a}")
+                self.emit(f"    MPY {b}")
+                self.emit("    PAC")
+                self.emit(f"    ADD {out_hi}")
+                self.emit(f"    SACL {out_hi}")
+            self.load_wide(out_lo, out_hi)
         elif op in {"&", "|", "^"}:
             instr = {"&": "AND", "|": "OR", "^": "XOR"}[op]
             for a, b in ((lo, rl), (hi, rh)):
@@ -2585,6 +2609,7 @@ DIRECT_OPS = {
     "LTP": 0x3E00,
     "LTS": 0x5B00,
     "MPY": 0x3800,
+    "MPYU": 0xCF00,
     "MPYA": 0x3A00,
     "MPYS": 0x3B00,
     "OR": 0x4D00,
