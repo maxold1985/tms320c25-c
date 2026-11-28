@@ -1,4 +1,7 @@
 import unittest
+import tempfile
+import json
+from c25system21 import main as system21_main
 from pathlib import Path
 from c25cpp import Preprocessor
 from test_abi_execution import execute
@@ -16,6 +19,17 @@ class SoftFloatTests(unittest.TestCase):
             with self.subTest(fn=fn, args=args):
                 source = self.library + "int main() { return " + fn + "(" + args + ") == " + expected + "; }"
                 self.assertEqual(execute(source, limit=1000000, optimize=True, stack_words=512)[0], 1)
+
+    def test_c67_build_softfloat(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            src = root / "main.c"
+            src.write_text('#include <c25softfloat.h>\nvolatile sf32_t result;\nint main(){ result = sf32_mul(0x3fc00000UL,0x40000000UL); return 0; }')
+            out = root / "build"
+            self.assertEqual(system21_main([str(src), "--program-base", "0x8000", "--data-base", "0x9000", "--with-softfloat", "-o", str(out)]), 0)
+            manifest = json.loads((out / "manifest.json").read_text())
+            self.assertLessEqual(manifest["program"]["words"], 0x4000)
+            self.assertGreaterEqual(manifest["data"]["words"], 512)
 
     def test_add_sub(self):
         self.check_cases([
