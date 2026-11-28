@@ -28,3 +28,20 @@ class System21ProfileTests(unittest.TestCase):
             self.assertEqual(m["data"]["words"]*2,(out/"data.bin").stat().st_size)
             self.assertFalse(m["mame_execution_validated"])
             self.assertIn("P:_start 0x8000",(out/"program.map").read_text())
+
+    def test_slave_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "main.c"
+            src.write_text('#include <system21_c67_slave.h>\nvolatile unsigned smoke_result;\nint main(){smoke_result=s21_slave_input_count();return 0;}')
+            out = root/"slave"
+            cmd = [str(src),"--role","slave","--program-base","0x8000","--data-base","0x200","-o",str(out)]
+            self.assertEqual(main(cmd),0)
+            m=json.loads((out/"manifest.json").read_text())
+            self.assertEqual(m["profile"],"namco-system21-c67-slave")
+            self.assertTrue(m["requires_b0_data_mapping"])
+            self.assertLessEqual(m["program"]["words"],4096)
+            self.assertLessEqual(m["data"]["words"],512)
+            self.assertEqual(main(cmd+["--with-sdk"]),1)
+            self.assertEqual(main(cmd+["--data-base","0x9000"]),1)
+            self.assertEqual(main(cmd+["--stack-words","1024"]),1)
