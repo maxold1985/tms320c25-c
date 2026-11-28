@@ -91,15 +91,23 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--map", type=Path)
     ap.add_argument("--data-image", type=Path, help="write initialized data RAM words")
     ap.add_argument("--endian", choices=("big", "little"), default="big")
-    ap.add_argument("--data-base", type=lambda s: int(s, 0), default=0)
-    ap.add_argument("--program-base", type=lambda s: int(s, 0), default=0)
+    ap.add_argument("--data-base", type=lambda s: int(s, 0), default=None)
+    ap.add_argument("--program-base", type=lambda s: int(s, 0))
+    ap.add_argument("-T", "--script", "--linker-script", type=Path, help="read MEMORY/SECTIONS/ENTRY linker script")
     ap.add_argument("--relocatable", action="store_true", help="use binary relocation linker even for v1 and ASM inputs")
     args = ap.parse_args(argv)
     try:
         from c25obj import FORMAT, build_object, link_objects
+        from c25linkscript import read_script
+        script = read_script(args.script) if args.script else None
+        if script:
+            script.check_bases(args.program_base, args.data_base)
+            args.program_base, args.data_base = script.program_base, script.data_base
+        else:
+            args.program_base, args.data_base = args.program_base or 0, args.data_base or 0
         inputs = [json.loads(p.read_text(encoding="utf-8")) if p.suffix.lower() == ".obj" else None
                   for p in args.inputs]
-        if args.relocatable or args.program_base or any(o and o.get("format") == FORMAT for o in inputs):
+        if script or args.relocatable or args.program_base or any(o and o.get("format") == FORMAT for o in inputs):
             objects = []
             for path, obj in zip(args.inputs, inputs):
                 if obj is None:
@@ -116,6 +124,7 @@ def main(argv: list[str]) -> int:
             assembler = C25Assembler(asm, args.data_base)
             words, _ = assembler.assemble()
             data, labels, data_labels = assembler.data_image(), assembler.labels, assembler.data_labels
+        entry = script.validate(words, data, labels) if script else None
     except (CompileError, ValueError, KeyError, TypeError, OSError) as exc:
         print(f"c25ld: error: {exc}", file=sys.stderr)
         return 1
@@ -127,6 +136,8 @@ def main(argv: list[str]) -> int:
             *(f"P:{name} 0x{addr:04X}" for name, addr in sorted(labels.items())),
             *(f"D:{name} 0x{addr:04X}" for name, addr in sorted(data_labels.items())),
         ]
+        if entry is not None:
+            lines.append(f"ENTRY 0x{entry:04X}")
         args.map.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return 0
 
