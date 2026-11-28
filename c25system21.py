@@ -59,7 +59,7 @@ def main(argv=None):
             if args.stack_words is not None:
                 cmd += ["--stack-words", str(args.stack_words)]
             if not args.no_opt:
-                cmd.append("-O")
+                cmd += ["-O", "--gc-functions"]
             for directory in args.I:
                 cmd += ["-I", directory]
             if tool_main(cmd):
