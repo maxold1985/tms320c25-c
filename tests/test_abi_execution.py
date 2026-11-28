@@ -448,6 +448,32 @@ class ABIExecutionTests(unittest.TestCase):
         """)
         self.assertEqual(result, 42)
 
+    def test_union_overlap_and_wide_struct_fields(self):
+        result, _ = execute("""
+            union Bits { unsigned long full; unsigned low; };
+            struct Inner { long x; int y; };
+            struct Outer { struct Inner p; unsigned long z; };
+            union Bits g = {0x12345678UL};
+            struct Inner global = {100000L, 7};
+            int main() {
+                union Bits u;
+                struct Outer v;
+                u.full = g.full;
+                if (u.low != 0x5678U) return 1;
+                u.low = 0xabcdU;
+                if (u.full != 0x1234abcdUL) return 2;
+                if (sizeof(union Bits) != 2) return 3;
+                v.p.x = global.x;
+                v.p.y = global.y;
+                v.z = 0x80000000UL;
+                if (v.p.x != 100000L || v.p.y != 7) return 4;
+                if (v.z != 0x80000000UL) return 5;
+                if (sizeof(struct Outer) != 5) return 6;
+                return 42;
+            }
+        """)
+        self.assertEqual(result, 42)
+
     def test_q30_mul_div(self):
         root = Path(__file__).resolve().parents[1]
         library = Preprocessor([root / "include"]).preprocess_file(root / "libc" / "c25fixed.c")
