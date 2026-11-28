@@ -20,4 +20,7 @@ q15_t q15_from_q30(q30_t value);
 q30_t q30_add(q30_t a, q30_t b);
 q30_t q30_sub(q30_t a, q30_t b);
 
+q30_t q30_mul(q30_t a, q30_t b);
+q30_t q30_div(q30_t a, q30_t b);
+
 #endif
