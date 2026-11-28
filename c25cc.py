@@ -1031,7 +1031,8 @@ class Parser:
 
 
 class CodeGen:
-    def __init__(self):
+    def __init__(self, stack_frames: bool = False):
+        self.stack_frames = stack_frames
         self.lines: list[str] = []
         self.label_id = 0
         self.temp_id = 0
@@ -1071,6 +1072,8 @@ class CodeGen:
         self.global_sizes = {g.name: g.size for g in program.globals}
         self.structs = program.structs
         self.defined_functions = {fn.name for fn in program.functions}
+        if self.stack_frames and 'main' not in self.defined_functions:
+            raise CompileError('stack frames require a single translation unit with main')
         self.function_params = {
         **C25_BUILTINS,
         **{name: [p.name for p in params] for name, params in program.prototypes.items()},
@@ -1083,7 +1086,10 @@ class CodeGen:
         for fn in program.functions:
             self.function(fn)
         self.emit("")
-        self.expand_frame_calls()
+        if self.stack_frames:
+            self.expand_dynamic_frames()
+        else:
+            self.expand_frame_calls()
         self.emit(".data")
         for g in program.globals:
             values = g.value if isinstance(g.value, list) else [g.value]
@@ -1106,6 +1112,84 @@ class CodeGen:
         for sym in sorted(self.data_symbols, key=lambda n: tuple((0, int(p)) if p.isdigit() else (1, p) for p in re.split(r"(\d+)", n))):
             self.emit(f"{sym}: .word 0")
         return "\n".join(self.lines) + "\n"
+
+    def expand_dynamic_frames(self):
+        """Experimental single-module ABI: AR1=SP, AR2=FP, AR3=address scratch."""
+        scratch = "__abi_frame_addr"
+        self.data_symbols.add(scratch)
+        layouts = {}
+        for name, frame in self.frames.items():
+            params = [f"{name}_{p}" for p in self.function_params[name]]
+            rest = sorted(set(frame) - set(params),
+                          key=lambda n: tuple((0, int(p)) if p.isdigit() else (1, p)
+                                              for p in re.split(r"(\d+)", n)))
+            slots = params + rest
+            if len(slots) + 1 > 256:
+                raise CompileError(f"frame for {name} exceeds software stack")
+            layouts[name] = {slot: i for i, slot in enumerate(slots)}
+            self.data_symbols.difference_update(slots)
+
+        def address(offset):
+            return [f"    SAR AR2, {scratch}", f"    LAR AR3, {scratch}",
+                    "    MAR *,AR3"] + ["    MAR *+"] * offset
+
+        def rewrite(line, layout):
+            parts = re.split(r"[\s,]+", line.strip())
+            if not parts or parts[0] not in {"LAC", "LACL", "LALK", "SACL", "SACH",
+                                               "ADD", "SUB", "AND", "OR", "XOR",
+                                               "MPY", "LT", "LAR", "SAR"}:
+                return [line]
+            op = parts[0]
+            index = 2 if op in {"LAR", "SAR"} else 1
+            if len(parts) <= index or parts[index] not in layout:
+                # Ordinary pointer accesses in the original lowering use AR0.
+                if len(parts) > 1 and parts[1] == "*":
+                    return ["    MAR *,AR0", line]
+                return [line]
+            code = address(layout[parts[index]])
+            if op == "LALK":
+                return code + [f"    SAR AR3, {scratch}", f"    LACL {scratch}"]
+            parts[index] = "*"
+            return code + ["    " + parts[0] + " " + ", ".join(parts[1:])]
+
+        result = []
+        current = None
+        for line in self.lines:
+            if line.startswith(".global "):
+                current = line.split()[1]
+            layout = layouts.get(current, {})
+            if line == "; __abi_enter":
+                nargs = len(self.function_params[current])
+                if current == "main":
+                    if nargs:
+                        raise CompileError("stack ABI requires main(void)")
+                    result.extend(["    LALK __abi_stack_0", f"    SACL {scratch}",
+                                   f"    LAR AR1, {scratch}", f"    LAR AR2, {scratch}"])
+                else:
+                    result.extend([f"    SAR AR1, {scratch}", f"    LAR AR3, {scratch}",
+                                   "    MAR *,AR3"] + ["    MAR *-"] * nargs +
+                                  [f"    SAR AR3, {scratch}", f"    LAR AR2, {scratch}"])
+                result.extend(["    MAR *,AR1"] + ["    MAR *+"] * (len(layout) - nargs))
+                continue
+            match = re.fullmatch(r"; __abi_call_(\d+)", line)
+            if match:
+                caller, callee, params, args = self.frame_calls[int(match.group(1))]
+                result.extend([f"    SAR AR2, {scratch}", f"    LACL {scratch}",
+                               "    MAR *,AR1", "    SACL *+"])
+                for slot in args:
+                    result.extend(rewrite(f"    LACL {slot}", layouts[caller]))
+                    result.extend(["    MAR *,AR1", "    SACL *+"])
+                result.append(f"    CALL {callee}")
+                continue
+            if line.strip() == "RET" and current:
+                # Restore SP and FP without touching the return accumulator.
+                result.extend([f"    SAR AR2, {scratch}", f"    LAR AR1, {scratch}"])
+                if current != "main":
+                    result.extend(["    MAR *,AR1", "    MAR *-", "    LAR AR2, *"])
+                result.append("    RET")
+                continue
+            result.extend(rewrite(line, layout))
+        self.lines = result
 
     def expand_frame_calls(self):
         result = []
@@ -1158,14 +1242,17 @@ class CodeGen:
             self.data_symbols.add(self.locals[param.name])
         self.emit(f".global {fn.name}")
         self.emit(f"{fn.name}:")
-        if fn.name == "main":
+        if self.stack_frames:
+            self.emit("; __abi_enter")
+            self.data_symbols.update(f"__abi_stack_{i}" for i in range(256))
+        elif fn.name == "main":
             self.emit("    LALK __abi_stack_0")
             self.data_symbols.add("__abi_sp_init")
             self.emit("    SACL __abi_sp_init")
             self.emit("    LAR AR1, __abi_sp_init")
             self.emit("    LAR AR2, __abi_sp_init")
             self.data_symbols.update(f"__abi_stack_{i}" for i in range(256))
-        if fn.params:
+        if fn.params and not self.stack_frames:
             if "main" in self.defined_functions and fn.name != "main":
                 self.emit("    ; internal ABI: arguments pushed left to right")
                 for param in reversed(fn.params):
@@ -1336,6 +1423,8 @@ class CodeGen:
 
             return
         if isinstance(stmt, InlineAsm):
+            if self.stack_frames:
+                raise CompileError("inline assembly is not supported with stack frames")
             self.inline_asm(stmt)
             return
         if isinstance(stmt, Block):
@@ -1472,6 +1561,8 @@ class CodeGen:
         elif isinstance(expr, Deref):
             self.indirect_load(expr, func)
         elif isinstance(expr, Call):
+            if self.stack_frames and (expr.name not in self.defined_functions or expr.name == "main"):
+                raise CompileError("stack frames support only calls to internal non-main functions")
             if expr.name in C25_BUILTINS:
                 self.builtin_call(expr, func)
                 return
@@ -1891,6 +1982,8 @@ class CodeGen:
             self.emit(f"    MPY {right}")
             self.emit("    PAC")
         elif expr.op in {"/", "%"}:
+            if self.stack_frames:
+                raise CompileError("division runtime is not yet supported with stack frames")
             self.emit(f"    LACL {left}")
             self.emit(f"    SACL __c25_dividend")
             self.emit(f"    LACL {right}")
@@ -1970,12 +2063,12 @@ class CodeGen:
         self.emit(f"{done}:")
 
 
-def compile_source(source: str) -> str:
+def compile_source(source: str, stack_frames: bool = False) -> str:
     tokens = tokenize(source) 
     print("TOKENS:")
     for t in tokens[:80]:
         print(t.kind, t.value)
-    return CodeGen().compile(Parser(tokenize(source)).parse())
+    return CodeGen(stack_frames=stack_frames).compile(Parser(tokenize(source)).parse())
 
 
 def object_from_asm(name: str, asm: str) -> dict[str, object]:
@@ -2202,6 +2295,8 @@ class C25Assembler:
                 return 1
             return 2
         if op in {"LAR", "SAR"}:
+            if parts[2].startswith("*"):
+                return 1
             if op == "LAR" and len(parts) >= 4:
                 return len([0xD001, self.value(parts[2]) & 0xFFFF]) + len(self.direct(0x6000, parts[3])) + len(self.direct(0x3000 | (self.ar(parts[1]) << 8), parts[3]))
             return 2
@@ -2396,9 +2491,10 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--endian", choices=("big", "little"), default="big", help="16-bit word byte order for --emit bin")
     ap.add_argument("--data-base", type=lambda s: int(s, 0), default=0, help="first data-memory address for variables")
     ap.add_argument("--map", type=Path, help="write symbol map for binary output")
+    ap.add_argument("--stack-frames", action="store_true", help="experimental AR2-relative software stack ABI")
     args = ap.parse_args(argv)
     try:
-        asm = compile_source(args.input.read_text(encoding="utf-8"))
+        asm = compile_source(args.input.read_text(encoding="utf-8"), stack_frames=args.stack_frames)
         if args.emit:
             emit = args.emit
         elif args.output and args.output.suffix.lower() == ".bin":
