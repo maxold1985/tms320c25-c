@@ -80,3 +80,17 @@ class CubeTests(unittest.TestCase):
                     m=json.loads((out/"manifest.json").read_text())
                     self.assertLessEqual(m["program"]["words"],limit)
                     self.assertLessEqual(m["data"]["words"],512 if role=="slave" else 24576)
+
+    def test_host_boot_gate(self):
+        master = source(ROOT/"examples/system21_cube_host_master.c",
+                        ["system21_c67.c","system21_math3d.c"])
+        writes=[]
+        self.assertEqual(execute(master,optimize=True,stack_words=512,limit=6000000,
+            io_write=lambda p,v:writes.append((p,v)),memory_initial={0xfff0:0})[0],10)
+        self.assertEqual(writes,[])
+        self.assertEqual(execute(master,optimize=True,stack_words=512,limit=3000000,
+            io_write=lambda p,v:writes.append((p,v)),memory_initial={0xfff0:0xc067})[0],0)
+        self.assertEqual(writes,[(2,0x7000)])
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(build([str(ROOT/"examples/system21_cube_host_master.c"),
+                "--with-sdk","--stack-words","512","-o",tmp]),0)
