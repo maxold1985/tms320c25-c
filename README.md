@@ -15,7 +15,7 @@ It lives outside `src` and does not depend on the rest of the repository.
 
 ## Supported C subset
 
-- `int`, `signed`, `char`, `signed char`, `short` and `signed short` globals and locals (one 16-bit addressable word each); `sizeof` returns target words
+- `int`, `signed`, `char`, `signed char`, `short` and `signed short`, `unsigned`, `unsigned char`, `unsigned short`, `unsigned int` and `uint16_t` globals and locals (one 16-bit addressable word each); `sizeof` returns target words
 - single character constants with common C escapes, octal and hexadecimal escapes
 - global/local arrays with constant and runtime indexes, such as `table[i]`
 - 16-bit integer literals, decimal or hexadecimal
@@ -41,8 +41,7 @@ It lives outside `src` and does not depend on the rest of the repository.
 - DSPRAM reads with `read_dspram(addr)`, which emits `LAR AR0, addr` followed
   by `LAC *`.
 
-Division and modulo emit a call to `__c25_divmod`; provide that routine in your
-runtime if you use `/` or `%`.
+Unsigned 16-bit division/modulo and signed division/modulo in `--stack-frames` mode use inline 16-step restoring division. Division by zero halts in a local trap loop. The legacy signed division path still requires `__c25_divmod`. Unsigned comparisons and shifts use word-width zero extension; `U`/`u` literal suffixes are accepted.
 
 ## Usage
 
@@ -144,7 +143,7 @@ resolves program labels, allocates data symbols from `--data-base`, and injects
 ## Current ANSI C Gaps
 
 The toolchain now has the requested layers, but it is not a certified complete
-ANSI C compiler. Missing areas include full unsigned arithmetic, `long`/`float`, unions/enums,
+ANSI C compiler. Missing areas include full C integer promotions, `long`/`float`, unions/enums,
 string literals, function-like macros, a production-ready stack ABI, full C pointer semantics, relocatable object records, and most of the
 hosted ANSI C library.
 
@@ -168,7 +167,6 @@ not a verified System 21 memory allocation. The program entry is main.
 The loader must initialize global data separately when using raw program ROM.
 
 Only internal calls in a single translation unit are supported in this mode.
-External calls, inline assembly, intrinsics and division runtime are not yet
-supported. Interrupt reentrancy is not supported. The instruction-level test
+External calls, inline assembly and intrinsics are not yet supported. Signed and unsigned word division are generated inline. Interrupt reentrancy is not supported. The instruction-level test
 interpreter covers only the ABI subset and is not a replacement for MAME or
 hardware validation. Default compilation retains the legacy ABI.
