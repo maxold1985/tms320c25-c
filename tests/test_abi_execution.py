@@ -82,12 +82,22 @@ def execute(source, limit=100000):
             acc = read(operand(lo))
         elif hi == 0x45:
             acc -= read(operand(lo))
+        elif hi == 0x49:
+            acc += read(operand(lo))
+        elif hi == 0x4C:
+            acc = (acc & ~65535) | ((acc ^ read(operand(lo))) & 65535)
         elif hi == 0x3C:
             t = signed(read(operand(lo)), 16)
         elif hi == 0x38:
             product = t * signed(read(operand(lo)), 16)
         elif word == 0xCE14:
             acc = product
+        elif word == 0xCE18:
+            acc <<= 1
+        elif word == 0xCE19:
+            acc = acc >> 1 if sxm else (acc & 0xFFFFFFFF) >> 1
+        elif word == 0xCE23:
+            acc = -acc
         elif word == 0xCE07:
             sxm = True
         elif word == 0xCE02:
@@ -101,6 +111,9 @@ def execute(source, limit=100000):
             if not hardware_stack:
                 return (signed(acc, 16), peak)
             pc = hardware_stack.pop()
+        elif hi in range(0xD0, 0xE0) and lo == 4:
+            acc &= words[pc] << (hi & 15)
+            pc += 1
         elif hi in range(0xD0, 0xE0) and lo in (1, 2, 3):
             value = extension(words[pc]) << (hi & 15)
             pc += 1
@@ -186,6 +199,51 @@ class ABIExecutionTests(unittest.TestCase):
         asm = compile_source("int f(void *p) { return 1; } int main() { return f(0); }",
                              stack_frames=True)
         C25Assembler(asm).assemble()
+
+    def test_unsigned_arithmetic_and_comparisons(self):
+        result, _ = execute("""
+            unsigned short high = 65535U;
+            unsigned int f(unsigned char x) { return x + 1U; }
+            int main() {
+                unsigned a = 32768u;
+                if (high < a) return 1;
+                if (a <= 32767) return 2;
+                if (f(high) != 0) return 3;
+                if (a >> 15 != 1) return 4;
+                if ((unsigned)-1 != 65535U) return 5;
+                return 42;
+            }
+        """)
+        self.assertEqual(result, 42)
+
+    def test_unsigned_division(self):
+        for a, b in [(65535, 1), (65535, 257), (32768, 3),
+                     (2, 5), (65535, 65534), (0, 1)]:
+            with self.subTest(a=a, b=b):
+                result, _ = execute(f"""
+                    int main() {{
+                        unsigned a = {a}U;
+                        unsigned b = {b}U;
+                        if (a / b != {a // b}U) return 1;
+                        if (a % b != {a % b}U) return 2;
+                        return 42;
+                    }}
+                """)
+                self.assertEqual(result, 42)
+
+    def test_signed_division_truncates_toward_zero(self):
+        result, _ = execute("""
+            int main() {
+                int a = -17;
+                int b = 5;
+                if (a / b != -3) return 1;
+                if (a % b != -2) return 2;
+                if (17 / -5 != -3) return 3;
+                if (a >> 2 != -5) return 4;
+                return 42;
+            }
+        """)
+        self.assertEqual(result, 42)
 
     def test_opcode_reference(self):
         asm = """.text
