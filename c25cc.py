@@ -1128,8 +1128,15 @@ class CodeGen:
                 result.extend([f"    LACL {slot}", "    MAR *,AR1", "    SACL *+"])
             self.data_symbols.add("__abi_result")
             result.extend([f"    CALL {callee}", "    SACL __abi_result"])
-            for slot in reversed(frame):
-                result.extend(["    MAR *,AR1", "    MAR *-", "    LAC *", f"    SACL {slot}"])
+            for offset, slot in reversed(list(enumerate(frame))):
+                # Address the saved word relative to the current frame base.
+                # AR1 still tracks the top of the saved context.
+                self.data_symbols.update({"__abi_frame_base", "__abi_frame_addr"})
+                result.extend(["    SAR AR2, __abi_frame_base",
+                               "    LACL __abi_frame_base", f"    ADLK {offset}",
+                               "    SACL __abi_frame_addr", "    LAR AR0, __abi_frame_addr",
+                               "    MAR *,AR0", "    LAC *", f"    SACL {slot}",
+                               "    MAR *,AR1", "    MAR *-"])
             result.extend(["    MAR *,AR1", "    MAR *-", "    LAC *",
                            "    SACL __abi_fp_save", "    LAR AR2, __abi_fp_save",
                            "    LACL __abi_result"])
