@@ -1,0 +1,56 @@
+import unittest
+from pathlib import Path
+from c25cpp import Preprocessor
+from test_abi_execution import execute
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class SoftFloatTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.library = Preprocessor([ROOT / "include"]).preprocess_file(ROOT / "libc" / "c25softfloat.c")
+
+    def check_cases(self, cases):
+        for fn, args, expected in cases:
+            with self.subTest(fn=fn, args=args):
+                source = self.library + "int main() { return " + fn + "(" + args + ") == " + expected + "; }"
+                self.assertEqual(execute(source, limit=1000000, optimize=True)[0], 1)
+
+    def test_add_sub(self):
+        self.check_cases([
+            ("sf32_add", "0x3fc00000UL,0x40100000UL", "0x40700000UL"),
+            ("sf32_sub", "0x3fc00000UL,0x40100000UL", "0xbf400000UL"),
+            ("sf32_add", "0x3f800000UL,0x33800000UL", "0x3f800000UL"),
+            ("sf32_add", "0x3f800001UL,0x33800000UL", "0x3f800002UL"),
+            ("sf32_add", "0x007fffffUL,1UL", "0x00800000UL"),
+            ("sf32_sub", "0x00800000UL,1UL", "0x007fffffUL"),
+            ("sf32_add", "0x7f800000UL,0xff800000UL", "0x7fc00000UL"),
+            ("sf32_add", "0x80000000UL,0x80000000UL", "0x80000000UL"),
+        ])
+
+    def test_multiply_divide(self):
+        self.check_cases([
+            ("sf32_mul", "0x3fc00000UL,0x40000000UL", "0x40400000UL"),
+            ("sf32_mul", "0x3f800001UL,0x3f800001UL", "0x3f800002UL"),
+            ("sf32_mul", "0x00800000UL,0x3f000000UL", "0x00400000UL"),
+            ("sf32_mul", "0x7f7fffffUL,0x40000000UL", "0x7f800000UL"),
+            ("sf32_mul", "0UL,0x7f800000UL", "0x7fc00000UL"),
+            ("sf32_div", "0x3f800000UL,0x40400000UL", "0x3eaaaaabUL"),
+            ("sf32_div", "0xbf800000UL,0UL", "0xff800000UL"),
+            ("sf32_div", "1UL,0x40000000UL", "0UL"),
+            ("sf32_div", "3UL,0x40000000UL", "2UL"),
+        ])
+
+    def test_conversions_and_compare(self):
+        self.check_cases([
+            ("sf32_from_i32", "1L", "0x3f800000UL"),
+            ("sf32_from_i32", "-123L", "0xc2f60000UL"),
+            ("sf32_from_i32", "2147483647L", "0x4f000000UL"),
+            ("sf32_from_i32", "(-2147483647L-1L)", "0xcf000000UL"),
+            ("sf32_to_i32", "0xc2f70000UL", "-123L"),
+            ("sf32_to_i32", "0x7f800000UL", "2147483647L"),
+            ("sf32_compare", "0x80000000UL,0UL", "0"),
+            ("sf32_compare", "0x7fc00001UL,0UL", "2"),
+            ("sf32_compare", "0xc0000000UL,0xbf800000UL", "-1"),
+        ])
