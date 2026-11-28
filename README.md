@@ -444,3 +444,20 @@ python c25cc.py main.c --stack-frames -O --ssa-report ssa.json --allocation-repo
 The JSON reports expose SSA versions, Phi inputs, dominators, frontiers,
 constant replacements, register assignments and frame sizes. Optimization
 is optional and does not imply full ANSI C or hardware validation.
+
+### Additional optimizations and loop analysis
+
+The `--stack-frames -O` pipeline also removes dead SACL/SACH stores to
+non-address-taken compiler temporaries, discards their unused frame slots
+and eliminates repeated identical direct loads of those temporaries within
+a basic block. Calls, labels, indirect memory, I/O and named variables
+remain conservative barriers. The C expression generator reuses identical
+pure sibling subexpressions of 16-bit integer operations; volatile
+references, pointers, calls, floating-point and potentially trapping
+operators are excluded from this local CSE.
+
+The SSA JSON report identifies natural loops, their headers, latches,
+members, existing preheaders and exit edges. The allocation JSON reports
+removed stores, redundant loads and unused temporaries. General DCE, global
+value numbering, loop-invariant code motion, strength reduction and loop
+unrolling are not implemented. All optimizations remain opt-in.
