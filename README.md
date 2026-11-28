@@ -2,8 +2,8 @@
 
 This folder contains a small standalone TMS320C25 C toolchain:
 
-- `c25cpp.py`: preprocessor with `#include`, object-like `#define`, `#ifdef`,
-  `#ifndef`, `#if`, `#else`, and `#endif`
+- `c25cpp.py`: preprocessor with `#include`, object-like and function-like `#define`, `#ifdef`,
+  `#ifndef`, `#if`, `#elif`, `#else`, and `#endif`
 - `c25cc.py`: C compiler, assembler, and object emitter
 - `c25ld.py`: linker for generated `.asm` / `.obj` modules
 - `c25tool.py`: one-command driver for mixed C/ASM preprocess + compile +
@@ -28,9 +28,9 @@ It lives outside `src` and does not depend on the rest of the repository.
 - blocks, `if/else`, `while`, `do/while`, `for`, `break`, `continue`, `return`
 - calls between compiled functions with `int` parameters/results
 - prototypes, such as `int abs(int x);`
-- simple `struct` definitions with `int` fields. Struct variables are lowered
+- simple and nested `struct` definitions with 16-bit scalar fields and file-scope enum declarations. Struct variables are lowered
   to fixed data symbols such as `point_x`, `point_y`, and `point_z`.
-- experimental runtime pointers and indirect addressing for one-word scalar values, including pointer parameters and array decay.
+- experimental runtime pointers and indirect addressing for one- and two-word scalar values, including pointer parameters and array decay.
 - TMS320C25 auxiliary-register intrinsics through `<c25regs.h>`:
   `AR0`..`AR7`, `c25_lar(ar, value)`, `c25_sar(ar)`, `c25_larp(ar)`,
   `c25_mar(ar)`, `c25_mar_inc(ar)`, and `c25_mar_dec(ar)`.
@@ -143,9 +143,7 @@ resolves program labels, allocates data symbols from `--data-base`, and injects
 ## Current ANSI C Gaps
 
 The toolchain now has the requested layers, but it is not a certified complete
-ANSI C compiler. Missing areas include full C integer promotions, `float`, unions/enums,
-string literals, function-like macros, a production-ready stack ABI, full C pointer semantics, relocatable object records, and most of the
-hosted ANSI C library.
+ANSI C compiler. Missing areas include full C integer promotions, `float`, unions, wide struct fields, full enum scoping, variadic macros/stringification/token pasting, a production-ready stack ABI, full C pointer semantics, relocatable object records, and most of the hosted ANSI C library.
 
 ## Experimental dynamic stack ABI
 
@@ -181,8 +179,28 @@ uses MPYU and two MPY cross-products; division uses a 32-step restoring
 algorithm, including a divide-by-zero halt. Mixed-width scalar arguments
 and 32-bit return values require `--stack-frames`. This is a private ABI.
 
-32-bit arrays, struct fields, dereferencing pointers to long, and taking
-addresses of long objects are not supported yet. Global initializers remain
-restricted to simple constants; integer promotions and constant folding
+32-bit arrays, pointer indexing, dereferencing pointers to long and taking addresses of long objects are supported. 32-bit struct fields remain unsupported. Global initializers remain restricted to simple constants; integer promotions and constant folding
 are not fully ANSI C compatible. Signed overflow is not defined by C.
 The instruction-level test harness is not hardware or MAME validation.
+
+## Extended preprocessor and initializers
+
+Function-like macros support nested argument expressions and recursive expansion guards. #if supports integer expressions, defined(), short-circuit logical operators and #elif chains. Quoted strings are preserved during macro expansion. Variadic macros, token pasting, stringification and invocations spanning unspliced physical lines are not supported.
+
+String literals are pooled in data memory as null-terminated 16-bit character words. Local/global arrays support inferred bounds and initializer lists; omitted elements are zero-filled. Global pointer initializers requiring relocations are not yet supported. Enums are file-scope standalone declarations; nested struct values with 16-bit scalar fields are supported, not general aggregate copying.
+
+## Program and data images
+
+```sh
+python c25tool.py main.c --stack-frames --no-libc --data-base 0x1000 -o program.bin --data-image data.bin --map program.map
+```
+
+The program binary contains instructions; the data image contains contiguous initialized RAM words starting at --data-base, including zero-filled storage. Load the two separately. The address 0x1000 is illustrative, not a verified System 21 memory location. The linker and standalone compiler also accept --data-image. The driver supports --stack-frames for C sources combined into one translation unit only. The map provides the main entry address. No board-specific startup/loader is provided.
+
+## Fixed-point library
+
+```sh
+python c25tool.py main.c libc/c25fixed.c --stack-frames --no-libc --data-base 0x1000 -o program.bin --data-image data.bin --map program.map
+```
+
+Include <c25fixed.h>. Q1.15 uses signed 16-bit words; Q2.30 uses signed 32-bit longs. Functions include saturating Q15 add/subtract/multiply/divide, Q15/Q30 conversion and saturating Q30 add/subtract. Q15 multiplication truncates via arithmetic right shift; division truncates toward zero and saturates on zero denominator (0/0 yields zero). Q30 multiplication/division are not included yet.
