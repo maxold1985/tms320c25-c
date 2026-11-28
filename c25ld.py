@@ -92,21 +92,40 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--data-image", type=Path, help="write initialized data RAM words")
     ap.add_argument("--endian", choices=("big", "little"), default="big")
     ap.add_argument("--data-base", type=lambda s: int(s, 0), default=0)
+    ap.add_argument("--program-base", type=lambda s: int(s, 0), default=0)
+    ap.add_argument("--relocatable", action="store_true", help="use binary relocation linker even for v1 and ASM inputs")
     args = ap.parse_args(argv)
     try:
-        asm = combine([load_module(path, i) for i, path in enumerate(args.inputs)])
-        assembler = C25Assembler(asm, args.data_base)
-        words, _ = assembler.assemble()
-    except (CompileError, json.JSONDecodeError) as exc:
+        from c25obj import FORMAT, build_object, link_objects
+        inputs = [json.loads(p.read_text(encoding="utf-8")) if p.suffix.lower() == ".obj" else None
+                  for p in args.inputs]
+        if args.relocatable or args.program_base or any(o and o.get("format") == FORMAT for o in inputs):
+            objects = []
+            for path, obj in zip(args.inputs, inputs):
+                if obj is None:
+                    objects.append(build_object(path.stem, path.read_text(encoding="utf-8")))
+                elif obj.get("format") == FORMAT:
+                    objects.append(obj)
+                elif obj.get("format") == "c25cc-obj-v1":
+                    objects.append(build_object(path.stem, obj["asm"]))
+                else:
+                    raise CompileError(f"{path}: unsupported object format")
+            words, data, labels, data_labels = link_objects(objects, args.data_base, args.program_base)
+        else:
+            asm = combine([load_module(path, i) for i, path in enumerate(args.inputs)])
+            assembler = C25Assembler(asm, args.data_base)
+            words, _ = assembler.assemble()
+            data, labels, data_labels = assembler.data_image(), assembler.labels, assembler.data_labels
+    except (CompileError, ValueError, KeyError, TypeError, OSError) as exc:
         print(f"c25ld: error: {exc}", file=sys.stderr)
         return 1
     args.output.write_bytes(words_to_bytes(words, args.endian))
     if args.data_image:
-        args.data_image.write_bytes(words_to_bytes(assembler.data_image(), args.endian))
+        args.data_image.write_bytes(words_to_bytes(data, args.endian))
     if args.map:
         lines = [
-            *(f"P:{name} 0x{addr:04X}" for name, addr in sorted(assembler.labels.items())),
-            *(f"D:{name} 0x{addr:04X}" for name, addr in sorted(assembler.data_labels.items())),
+            *(f"P:{name} 0x{addr:04X}" for name, addr in sorted(labels.items())),
+            *(f"D:{name} 0x{addr:04X}" for name, addr in sorted(data_labels.items())),
         ]
         args.map.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return 0
