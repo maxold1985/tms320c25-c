@@ -18,7 +18,7 @@ from pathlib import Path
 
 
 KEYWORDS = { "int", "return", "if", "else", "while", "for", "do", "break", "continue", "struct", "typedef", "volatile", "const", "void",
-            "uint16_t","int16_t", "sizeof", "char", "short", "signed", "unsigned", "long", "enum",}
+            "uint16_t","int16_t", "sizeof", "char", "short", "signed", "unsigned", "long", "enum", "union",}
 C25_REGS = {f"AR{i}": i for i in range(8)}
 C25_PORTS = {f"PA{digit}": value for value, digit in enumerate("0123456789ABCDEF")}
 C25_MMR = {
@@ -172,7 +172,10 @@ class CType:
     is_volatile: bool = False
 
     def is_struct(self) -> bool:
-        return self.base.startswith("struct ")
+        return self.base.startswith(("struct ", "union "))
+
+    def tag(self):
+        return self.base.split(" ", 1)[-1]
 
 
 @dataclasses.dataclass
@@ -187,6 +190,7 @@ class StructField:
 class StructDef:
     name: str
     fields: list[StructField]
+    is_union: bool = False
 
 @dataclasses.dataclass
 class TypedefDecl:
@@ -477,13 +481,15 @@ class Parser:
         if ctype.base in ("int", "uint16_t", "int16_t", "char", "short"):
             return 1
 
-        struct_name = ctype.base.removeprefix("struct ")
+        struct_name = ctype.tag()
         if struct_name in self.structs:
             size = 0
 
             for field in self.structs[struct_name].fields:
                 size += self.sizeof_type(field.ctype) * field.array_size
 
+            if self.structs[struct_name].is_union:
+                return max(self.sizeof_type(f.ctype) * f.array_size for f in self.structs[struct_name].fields)
             return size
         cur = self.current()
         raise CompileError(f"{cur.line}:{cur.col}: unsupported void declaration")
@@ -505,7 +511,7 @@ class Parser:
             if self.current().kind == "enum" and (self.tokens[self.i + 1].kind == "{" or self.tokens[self.i + 2].kind == "{"):
                 self.enum_definition()
                 continue
-            if self.current().kind == "struct" and self.tokens[self.i + 2].kind == "{":
+            if self.current().kind in {"struct", "union"} and self.tokens[self.i + 2].kind == "{":
                 struct_def = self.struct_definition()
                 self.structs[struct_def.name] = struct_def
                 continue
@@ -662,7 +668,9 @@ class Parser:
         return name, ctype
     
     def struct_definition(self) -> StructDef:
-        self.expect("struct")
+        is_union = bool(self.match("union"))
+        if not is_union:
+            self.expect("struct")
 
         name = None
         if self.current().kind == "ident":
@@ -695,7 +703,7 @@ class Parser:
             #   struct Vec3 v;      // struct dentro de struct ainda não
             #   struct Node **pp;   // ponteiro duplo ainda não
             if field_type.is_struct() and field_type.pointer == 0:
-                if field_type.base.removeprefix("struct ") not in self.structs:
+                if field_type.tag() not in self.structs:
                     raise CompileError("nested struct must be defined before use")
                 if array_size and array_size > 1:
                     raise CompileError("arrays of nested structs are not supported")
@@ -704,12 +712,18 @@ class Parser:
                 cur = self.current()
                 raise CompileError(f"{cur.line}:{cur.col}: pointer-to-pointer fields are not supported")
 
+            if is_union and ((array_size or 1) != 1 or (field_type.is_struct() and not field_type.pointer)):
+                raise CompileError("only scalar union members are supported")
+            if not is_union and field_type.base.startswith("union ") and not field_type.pointer:
+                raise CompileError("nested union values are not yet supported")
             fields.append(StructField(field_name, field_type, array_size or 1))
 
         self.expect(";")
         if name is None:
             name = "<anonymous>"
-        return StructDef(name, fields)
+        if not fields:
+            raise CompileError("empty aggregate")
+        return StructDef(name, fields, is_union)
 
     def parse_struct_fields_until_close_brace(self) -> list[StructField]:
         fields: list[StructField] = []
@@ -753,6 +767,7 @@ class Parser:
                 "unsigned",
                 "long",
                 "enum",
+                "union",
                 "uint16_t",
                 "int16_t",
                 "void",
@@ -768,6 +783,7 @@ class Parser:
                 "unsigned",
                 "long",
                 "enum",
+                "union",
                 "uint16_t",
                 "int16_t",
                 "void",
@@ -845,10 +861,10 @@ class Parser:
             if tag not in self.enum_tags:
                 raise CompileError(f"unknown enum {tag}")
             base = "int"
-        elif tok.kind == "struct":
+        elif tok.kind in {"struct", "union"}:
             self.i += 1
             name = self.expect("ident").value
-            base = "struct " + name
+            base = tok.kind + " " + name
                 
 
         elif tok.kind == "ident" and tok.value in self.typedefs:
@@ -1262,8 +1278,11 @@ class CodeGen:
             if any(self.wide_type(p.ctype) for ps in self.param_types.values() for p in ps):
                 raise CompileError("32-bit parameters require --stack-frames")
         for st in program.structs.values():
-            if any(self.wide_type(f.ctype) for f in st.fields):
-                raise CompileError("32-bit struct members are not yet supported")
+            if any(self.wide_type(f.ctype) and f.array_size > 1 for f in st.fields):
+                raise CompileError("arrays of wide struct members are not yet supported")
+        for g in program.globals:
+            if g.ctype.is_struct() and not g.ctype.pointer and g.name in self.global_arrays:
+                raise CompileError("arrays of aggregate values are not yet supported")
         self.defined_functions = {fn.name for fn in program.functions}
         if self.stack_frames and 'main' not in self.defined_functions:
             raise CompileError('stack frames require a single translation unit with main')
@@ -1299,11 +1318,14 @@ class CodeGen:
                     self.emit(f"{g.name}: .word {self.word(v)}")
                     self.emit(f"{g.name}__hi: .word {self.word(v >> 16)}")
             elif g.ctype.is_struct() and g.ctype.pointer == 0:
-                fields = self.struct_fields(g.ctype)
-
-                for i, field in enumerate(fields):
-                    v = values[i] if i < len(values) else 0
+                slots = self.aggregate_slots(g.ctype)
+                pos = 0
+                for field, words in slots:
+                    v = values[pos] if pos < len(values) else 0
+                    pos += 1
                     self.emit(f"{g.name}_{field}: .word {self.word(v)}")
+                    if words == 2:
+                        self.emit(f"{g.name}_{field}__hi: .word {self.word(v >> 16)}")
 
             elif g.name not in self.global_arrays:
                 v = values[0] if values else 0
@@ -1520,23 +1542,33 @@ class CodeGen:
         self.data_symbols.add(local)
         return local
 
-    def struct_fields(self, ctype: CType) -> list[str]:
-        name = ctype.base.removeprefix("struct ")
-        if name not in self.structs:
-            raise CompileError(f"unknown struct {name}")
-        result: list[str] = []
-        for field in self.structs[name].fields:
-            array_size = field.array_size or 1
-            if field.ctype.is_struct() and field.ctype.pointer == 0:
-                for child in self.struct_fields(field.ctype):
-                    result.append(f"{field.name}_{child}")
-                continue
-            if array_size > 1:
-                for i in range(array_size):
-                    result.append(f"{field.name}_{i}")
-                continue
-            result.append(field.name)
+    def aggregate_slots(self, ctype):
+        st = self.structs.get(ctype.tag())
+        if st is None:
+            raise CompileError(f"unknown aggregate {ctype.base}")
+        if st.is_union:
+            return [("__union", 2 if any(self.wide_type(f.ctype) for f in st.fields) else 1)]
+        result = []
+        for field in st.fields:
+            size = field.array_size or 1
+            if field.ctype.is_struct() and not field.ctype.pointer:
+                if self.structs[field.ctype.tag()].is_union:
+                    raise CompileError("nested union values are not yet supported")
+                for child, words in self.aggregate_slots(field.ctype):
+                    result.append((field.name + "_" + child, words))
+            elif size > 1:
+                result.extend((f"{field.name}_{i}", 1) for i in range(size))
+            else:
+                result.append((field.name, 2 if self.wide_type(field.ctype) else 1))
         return result
+
+    def struct_fields(self, ctype):
+        fields = []
+        for name, words in self.aggregate_slots(ctype):
+            fields.append(name)
+            if words == 2:
+                fields.append(name + "__hi")
+        return fields
 
     def field_base_name(self, expr: Field) -> str:
         base = expr.base
@@ -1575,6 +1607,10 @@ class CodeGen:
         ctype = self.local_types.get(base) or self.global_types.get(base)
         if ctype is None or not ctype.is_struct() or ctype.pointer:
             raise CompileError(f"{base} is not a struct value")
+        if self.structs[ctype.tag()].is_union:
+            if not isinstance(expr.base, Var) or not any(f.name == expr.name for f in self.structs[ctype.tag()].fields):
+                raise CompileError("invalid union member")
+            return f"{base}___union" if base in self.globals else f"{fn}_{base}___union"
         member = self.flatten_member(expr)
         prefix = base + "_"
         field_name = member[len(prefix):] if member.startswith(prefix) else expr.name
@@ -1707,6 +1743,8 @@ class CodeGen:
             if array_match:
                 base = array_match.group(1)
                 size = int(array_match.group(2))
+                if stmt.ctype.is_struct() and not stmt.ctype.pointer:
+                    raise CompileError("arrays of aggregate values are not yet supported")
                 self.local_arrays[base] = size
                 self.local_types[base] = stmt.ctype
                 for i in range(size * (2 if self.wide_type(stmt.ctype) else 1)):
@@ -1721,8 +1759,8 @@ class CodeGen:
                 self.store_typed(self.symbol(stmt.name, func), stmt.ctype, stmt.init, func)
         elif isinstance(stmt, Assign):
             if self.wide_type(self.expression_type(stmt.target)):
-                if isinstance(stmt.target, Var):
-                    self.store_typed(self.symbol(stmt.target.name, func), self.expression_type(stmt.target), stmt.expr, func)
+                if isinstance(stmt.target, (Var, Field)):
+                    self.store_typed(self.lvalue_symbol(stmt.target, func), self.expression_type(stmt.target), stmt.expr, func)
                 else:
                     self.store_wide_indirect(stmt.target, stmt.expr, func)
                 return
@@ -1848,7 +1886,7 @@ class CodeGen:
             return self.return_types.get(expr.name, CType())
         if isinstance(expr, Field):
             ctype = self.expression_type(expr.base)
-            struct = self.structs.get(ctype.base.removeprefix("struct "))
+            struct = self.structs.get(ctype.tag())
             if struct:
                 for field in struct.fields:
                     if field.name == expr.name:
@@ -1925,7 +1963,11 @@ class CodeGen:
             else:
                 self.emit(f"    LAC {self.index_symbol(expr, func)}")
         elif isinstance(expr, Field):
-            self.emit(f"    LACL {self.field_symbol(expr, func)}")
+            sym = self.field_symbol(expr, func)
+            if self.wide_type(self.expression_type(expr)):
+                self.load_wide(sym, sym + "__hi")
+            else:
+                self.emit(f"    LACL {sym}")
         elif isinstance(expr, AddressOf):
             self.emit_address(expr.expr, func)
         elif isinstance(expr, Deref):
