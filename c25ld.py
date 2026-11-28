@@ -25,6 +25,16 @@ LOCAL_PREFIXES = (
     "do_",
     "enddo_",
     "not_",
+    "__strlit_",
+    "word_shift_",
+    "wide_shift_",
+    "wide_cmp_",
+    "div_",
+    "long_div_",
+    "long_abs_",
+    "shift_",
+    "shr_div2_",
+    "for_post_",
 )
 
 
@@ -79,6 +89,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("inputs", nargs="+", type=Path)
     ap.add_argument("-o", "--output", type=Path, required=True)
     ap.add_argument("--map", type=Path)
+    ap.add_argument("--data-image", type=Path, help="write initialized data RAM words")
     ap.add_argument("--endian", choices=("big", "little"), default="big")
     ap.add_argument("--data-base", type=lambda s: int(s, 0), default=0)
     args = ap.parse_args(argv)
@@ -90,6 +101,8 @@ def main(argv: list[str]) -> int:
         print(f"c25ld: error: {exc}", file=sys.stderr)
         return 1
     args.output.write_bytes(words_to_bytes(words, args.endian))
+    if args.data_image:
+        args.data_image.write_bytes(words_to_bytes(assembler.data_image(), args.endian))
     if args.map:
         lines = [
             *(f"P:{name} 0x{addr:04X}" for name, addr in sorted(assembler.labels.items())),
