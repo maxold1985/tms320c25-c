@@ -2,6 +2,7 @@ import unittest
 import tempfile
 import json
 from c25system21 import main as system21_main
+from c25cc import compile_source, CompileError
 from pathlib import Path
 from c25cpp import Preprocessor
 from test_abi_execution import execute
@@ -30,6 +31,19 @@ class SoftFloatTests(unittest.TestCase):
             manifest = json.loads((out / "manifest.json").read_text())
             self.assertLessEqual(manifest["program"]["words"], 0x4000)
             self.assertGreaterEqual(manifest["data"]["words"], 512)
+
+    def test_prune_unreachable_functions(self):
+        source = """
+            int dead() { return 99; }
+            int f(int x) { if (x == 0) return 1; return f(x-1); }
+            int main() { return f(2); }
+        """
+        asm = compile_source(source, stack_frames=True, gc_functions=True)
+        self.assertNotIn(".global dead", asm)
+        self.assertIn(".global f", asm)
+        self.assertIn("CALL f", asm)
+        with self.assertRaises(CompileError):
+            compile_source("int f(){return 0;}", stack_frames=True, gc_functions=True)
 
     def test_add_sub(self):
         self.check_cases([
