@@ -42,6 +42,8 @@ C25_BUILTINS = {
     "c25_mar": ["ar"],
     "c25_mar_inc": ["ar"],
     "c25_mar_dec": ["ar"],
+    "c25_io_read": ["port"],
+    "c25_io_write": ["port", "value"],
     "c25_mmr_read": ["reg"],
     "c25_mmr_write": ["reg", "value"],
     "read_dspram": ["addr"],
@@ -1375,7 +1377,7 @@ class CodeGen:
             parts = re.split(r"[\s,]+", line.strip())
             if not parts or parts[0] not in {"LAC", "LACL", "LALK", "SACL", "SACH",
                                                "ADD", "SUB", "AND", "OR", "XOR",
-                                               "MPY", "MPYU", "LT", "LAR", "SAR", "ZALS", "SUBS", "ADDS"}:
+                                               "MPY", "MPYU", "LT", "LAR", "SAR", "ZALS", "SUBS", "ADDS", "IN", "OUT"}:
                 return [line]
             op = parts[0]
             index = 2 if op in {"LAR", "SAR"} else 1
@@ -1883,6 +1885,8 @@ class CodeGen:
         if isinstance(expr, CastExpr):
             return expr.ctype
         if isinstance(expr, Call):
+            if expr.name in {"c25_io_read", "c25_io_write"}:
+                return CType("uint16_t")
             return self.return_types.get(expr.name, CType())
         if isinstance(expr, Field):
             ctype = self.expression_type(expr.base)
@@ -1976,7 +1980,7 @@ class CodeGen:
             else:
                 self.indirect_load(expr, func)
         elif isinstance(expr, Call):
-            if self.stack_frames and (expr.name not in self.defined_functions or expr.name == "main"):
+            if self.stack_frames and expr.name not in {"c25_io_read", "c25_io_write"} and (expr.name not in self.defined_functions or expr.name == "main"):
                 raise CompileError("stack frames support only calls to internal non-main functions")
             if expr.name in C25_BUILTINS:
                 self.builtin_call(expr, func)
@@ -2254,6 +2258,20 @@ class CodeGen:
         expected = len(C25_BUILTINS[name])
         if len(expr.args) != expected:
             raise CompileError(f"{name} expects {expected} args, got {len(expr.args)}")
+        if name in {"c25_io_read", "c25_io_write"}:
+            port = expr.args[0]
+            if not isinstance(port, Num) or not 0 <= port.value <= 15:
+                raise CompileError("I/O port must be a constant 0..15")
+            slot = self.temp()
+            if name == "c25_io_write":
+                self.expr(expr.args[1], func)
+                self.emit(f"    SACL {slot}")
+                self.emit(f"    OUT {slot}, {port.value}")
+                self.emit("    LACK 0")
+            else:
+                self.emit(f"    IN {slot}, {port.value}")
+                self.emit(f"    ZALS {slot}")
+            return
         if name == "render_begin":
             self.emit_render_begin()
             return
