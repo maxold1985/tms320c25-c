@@ -250,3 +250,39 @@ int sf32_compare(sf32_t a, sf32_t b) {
     return 1;
 }
 
+
+sf32_t sf32_from_u32(unsigned long x) {
+    int e = 153;
+    if (x == 0UL) return 0UL;
+    while (x >= 0x08000000UL) {
+        x = sf32_jam(x, 1);
+        e += 1;
+    }
+    while (x < 0x04000000UL) {
+        x = x << 1;
+        e -= 1;
+    }
+    return sf32_pack(0UL, e, x);
+}
+
+/* Defined library policy: saturate out-of-range values, NaN maps to zero. */
+unsigned long sf32_to_u32(sf32_t x) {
+    int e = sf32_exp(x) - 127;
+    unsigned long m;
+    if (sf32_is_nan(x) || (x & 0x80000000UL) != 0UL || e < 0) return 0UL;
+    if (e >= 32) return 0xffffffffUL;
+    m = sf32_sig(x);
+    if (e >= 23) return m << (e-23);
+    return m >> (23-e);
+}
+
+int sf32_test(sf32_t a, sf32_t b, int op) {
+    int c = sf32_compare(a, b);
+    if (op == 0) return c == 0;
+    if (op == 1) return c != 0;
+    if (c == 2) return 0;
+    if (op == 2) return c < 0;
+    if (op == 3) return c <= 0;
+    if (op == 4) return c > 0;
+    return c >= 0;
+}
