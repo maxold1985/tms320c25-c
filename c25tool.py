@@ -85,7 +85,7 @@ def mixed_modules(args: argparse.Namespace, pp: Preprocessor) -> tuple[list[str]
             raise CompileError("--with-softfloat requires C inputs and --stack-frames")
         c_sources.append(pp.preprocess_file(DEFAULT_SOFTFLOAT))
     if c_sources:
-        modules.insert(0, compile_source("\n".join(c_sources), stack_frames=args.stack_frames, optimize=args.optimize, stack_words=args.stack_words or (512 if args.with_softfloat else 256)))
+        modules.insert(0, compile_source("\n".join(c_sources), stack_frames=args.stack_frames, optimize=args.optimize, stack_words=args.stack_words or (512 if args.with_softfloat else 256), gc_functions=args.gc_functions))
     if args.startup:
         modules.insert(0, DEFAULT_STARTUP.read_text(encoding="utf-8"))
 
@@ -106,6 +106,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("-O", "-O1", dest="optimize", action="store_true")
     ap.add_argument("--obj-v2", action="store_true", help="emit binary relocatable object")
     ap.add_argument("--program-base", type=lambda s: int(s, 0), default=0)
+    ap.add_argument("--gc-functions", action="store_true", help="omit functions unreachable from main in closed C executable")
     ap.add_argument("--stack-words", type=int, help="software stack words (default 256; 512 with softfloat)")
     ap.add_argument("--stack-frames", action="store_true", help="experimental stack ABI")
     ap.add_argument("--no-libc", action="store_true", help="do not link the bundled libc source")
@@ -113,6 +114,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--with-string", action="store_true", help="include freestanding string/memory runtime")
     ap.add_argument("--startup", action="store_true", help="prepend generic _start calling main; external RAM initialization required")
     args = ap.parse_args(argv)
+    if args.gc_functions and (args.emit != "bin" or any(Path(p).suffix.lower() != ".c" for p in args.inputs)):
+        ap.error("--gc-functions requires a closed C binary build")
     defines: dict[str, str] = {}
     for item in args.defines:
         name, _, value = item.partition("=")
