@@ -448,6 +448,30 @@ class ABIExecutionTests(unittest.TestCase):
         """)
         self.assertEqual(result, 42)
 
+    def test_q30_mul_div(self):
+        root = Path(__file__).resolve().parents[1]
+        library = Preprocessor([root / "include"]).preprocess_file(root / "libc" / "c25fixed.c")
+        cases = [
+            ("mul", 536870912, 536870912, 268435456),
+            ("mul", -536870912, 536870912, -268435456),
+            ("mul", 2147483647, 2147483647, 2147483647),
+            ("mul", -2147483648, 1073741824, -2147483648),
+            ("mul", -1, 536870912, 0),
+            ("div", 536870912, 1073741824, 536870912),
+            ("div", -536870912, 1073741824, -536870912),
+            ("div", 1073741824, 536870912, 2147483647),
+            ("div", -1073741824, 536870912, -2147483648),
+            ("div", 1, 3, 357913941),
+            ("div", 0, 0, 0),
+            ("div", -1, 0, -2147483648),
+        ]
+        def literal(x):
+            return "(-2147483647L-1L)" if x == -2147483648 else str(x) + "L"
+        for op, a, b, expected in cases:
+            with self.subTest(op=op,a=a,b=b):
+                source = library + f"int main() {{ return q30_{op}({literal(a)}, {literal(b)}) == {literal(expected)}; }}"
+                self.assertEqual(execute(source, limit=1000000)[0], 1)
+
     def test_fixed_point_library(self):
         root = Path(__file__).resolve().parents[1]
         pp = Preprocessor([root / "include"])
