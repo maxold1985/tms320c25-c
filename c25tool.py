@@ -157,7 +157,7 @@ def main(argv: list[str]) -> int:
             return 0
         if script or args.program_base:
             from c25obj import build_object, link_objects
-            words, data, labels, data_labels = link_objects([build_object(args.inputs[0].stem, asm)], args.data_base, args.program_base)
+            words, data, labels, data_labels = link_objects([build_object(args.inputs[0].stem, asm)], args.data_base, args.program_base, script=script)
         else:
             assembler = C25Assembler(asm, args.data_base)
             words, _ = assembler.assemble()
