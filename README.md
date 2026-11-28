@@ -693,3 +693,56 @@ guarantee the original firmware is not using them. All waits are bounded.
 Timeouts require reloading in a clean session. This does not provide
 cold ROM boot, a verified C67 upload handshake, palette/frame swap
 or real hardware timing. The Lua script has not been run on MAME here.
+
+### Native MAME debugger scripts
+
+After building the four host/cube programs as above, run from the repository:
+
+```sh
+python c25debug.py -o build/debugger
+```
+
+This validates both M68000 raw images and both C67 manifests, converts DSP
+words to the native byte order of the MAME host for the debugger's load
+command, and generates system21_load.dbg, system21_status.dbg and
+system21_entry.lua. For MAME on a different host, pass --host-endian.
+The original program.bin/data.bin files are unchanged. Paths in the
+generated script are absolute.
+
+Launch a C67 game with -debug -console, boot the original firmware and
+break into the debugger in a disposable session. Confirm the CPU tags
+and that both active DSPs are out of reset and the slave B0 is mapped as
+data. In the debugger command field (not the Lua console):
+
+```text
+source C:/path/to/tms320c25-c/build/debugger/system21_load.dbg
+```
+
+The two 68000 first words should be 46fc. The script loads all six images
+into explicit device/address spaces and clears the boot mailbox. It does
+not automatically resume or change PC. In the MAME Lua console execute:
+
+```lua
+dofile("C:/path/to/tms320c25-c/build/debugger/system21_entry.lua")
+```
+
+This checks every loaded word and sets the four CPU entry PCs directly.
+Do not use consecutive focus/do pc commands to set different CPUs:
+focus changes debugger observation, not immediately the visible register
+context. If the Lua console cannot process commands while the debugger
+is stopped in your MAME frontend, use the existing system21_host_boot.lua
+all-Lua loader instead from a paused emulation session.
+
+After the helper succeeds, use g in the debugger and break again to run:
+
+```text
+source C:/path/to/tms320c25-c/build/debugger/system21_status.dbg
+```
+
+Expected hexadecimal mailbox: REQ=5321 ACK=6800 GO=C067; DSP master
+result=0037 (55), DSP slave result=0006. The generator uses the map
+symbols, not hard-coded result addresses. It targets current MAME
+debugger load semantics (byte addresses on M68000; word addresses and
+native-endian 16-bit file reads on C67). Only the generated scripts and
+binary conversion have regression tests; actual MAME execution remains
+unverified. These scripts do not implement cold boot or video presentation.
