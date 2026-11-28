@@ -18,7 +18,7 @@ from pathlib import Path
 
 
 KEYWORDS = { "int", "return", "if", "else", "while", "for", "do", "break", "continue", "struct", "typedef", "volatile", "const", "void",
-            "uint16_t","int16_t", "sizeof", "char", "short", "signed",}
+            "uint16_t","int16_t", "sizeof", "char", "short", "signed", "unsigned",}
 C25_REGS = {f"AR{i}": i for i in range(8)}
 C25_PORTS = {f"PA{digit}": value for value, digit in enumerate("0123456789ABCDEF")}
 C25_MMR = {
@@ -56,7 +56,7 @@ TOKEN_RE = re.compile(
   | (?P<comment>//[^\n]*|/\*.*?\*/)
   | (?P<charlit>'(?:\\.|[^'\\\n])*')
   | (?P<string>"(?:\\.|[^"\\])*")
-  | (?P<number>0[xX][0-9a-fA-F]+|\d+)
+  | (?P<number>(?:0[xX][0-9a-fA-F]+|\d+)[uU]?)
   | (?P<ident>[A-Za-z_][A-Za-z0-9_]*)
   | (?P<op>\|\||&&|->|==|!=|<=|>=|\+=|-=|\*=|/=|%=|<<|>>|[+\-*/%<>=!;:,.(){}\[\]&|^])
   | (?P<bad>.)
@@ -162,6 +162,7 @@ class Program:
     prototypes: dict[str, list["Param"]] = dataclasses.field(default_factory=dict)
     structs: dict[str, "StructDef"] = dataclasses.field(default_factory=dict)
     typedefs: dict[str, CType] = dataclasses.field(default_factory=dict)
+    return_types: dict[str, CType] = dataclasses.field(default_factory=dict)
 
 @dataclasses.dataclass
 class CType:
@@ -303,6 +304,7 @@ class Expr:
 @dataclasses.dataclass
 class Num(Expr):
     value: int
+    unsigned: bool = False
 
 
 @dataclasses.dataclass
@@ -474,6 +476,7 @@ class Parser:
         globals_: list[Global] = []
         funcs: list[Function] = []
         prototypes: dict[str, list[Param]] = {}
+        return_types: dict[str, CType] = {}
         #structs: dict[str, StructDef] = {}
 
         while self.current().kind != "eof":
@@ -503,6 +506,7 @@ class Parser:
                     
             if self.match("("):
                 params = self.param_list()
+                return_types[name] = ctype
                 
                 if self.match(";"):
                     prototypes[name] = params
@@ -514,7 +518,7 @@ class Parser:
                 size = 1
                 if self.match("["):
                     size_tok = self.expect("number")
-                    size = int(size_tok.value, 0)
+                    size = int(size_tok.value.rstrip("uU"), 0)
                     if size <= 0:
                         raise CompileError(f"{size_tok.line}:{size_tok.col}: array size must be positive")
                     self.expect("]")
@@ -536,7 +540,7 @@ class Parser:
                 globals_.append(Global(name, value, size, ctype))
                 print("ADD GLOBAL:", name, ctype, value, size)
                 print("AFTER GLOBAL:", self.current().kind, self.current().value)
-        return Program(globals_, funcs, prototypes, self.structs, dict(self.typedefs))
+        return Program(globals_, funcs, prototypes, self.structs, dict(self.typedefs), return_types)
         
     def initializer_list(self) -> list[int]:
         values: list[int] = []
@@ -643,7 +647,7 @@ class Parser:
 
                 if self.match("["):
                     size_tok = self.expect("number")
-                    array_size = int(size_tok.value, 0)
+                    array_size = int(size_tok.value.rstrip("uU"), 0)
                     if array_size <= 0:
                         raise CompileError(
                             f"{size_tok.line}:{size_tok.col}: array size must be positive"
@@ -670,6 +674,7 @@ class Parser:
                 "char",
                 "short",
                 "signed",
+                "unsigned",
                 "uint16_t",
                 "int16_t",
                 "void",
@@ -682,6 +687,7 @@ class Parser:
                 "char",
                 "short",
                 "signed",
+                "unsigned",
                 "uint16_t",
                 "int16_t",
                 "void",
@@ -704,7 +710,14 @@ class Parser:
                 continue
         #self.i += 1    
         tok = self.current()
-        if tok.kind == "signed":
+        if tok.kind == "unsigned":
+            self.i += 1
+            if self.match("short"):
+                self.match("int")
+            elif not self.match("char"):
+                self.match("int")
+            base = "uint16_t"
+        elif tok.kind == "signed":
             self.i += 1
             if self.match("char"):
                 base = "char"
@@ -807,7 +820,7 @@ class Parser:
             name = self.expect("ident").value
             if self.match("["):
                 size_tok = self.expect("number")
-                size = int(size_tok.value, 0)
+                size = int(size_tok.value.rstrip("uU"), 0)
                 if size <= 0:
                     raise CompileError(f"{size_tok.line}:{size_tok.col}: array size must be positive")
                 self.expect("]")
@@ -959,26 +972,24 @@ class Parser:
 
     def fold_binary(self, op: str, left: Expr, right: Expr) -> Expr:
         if isinstance(left, Num) and isinstance(right, Num):
-            if op == "+":
-                return Num(left.value + right.value)
-            if op == "-":
-                return Num(left.value - right.value)
-            if op == "*":
-                return Num(left.value * right.value)
-            if op == "/" and right.value != 0:
-                return Num(left.value // right.value)
-            if op == "%" and right.value != 0:
-                return Num(left.value % right.value)
-            if op == "&":
-                return Num(left.value & right.value)
-            if op == "|":
-                return Num(left.value | right.value)
-            if op == "^":
-                return Num(left.value ^ right.value)
-            if op == "<<":
-                return Num(left.value << right.value)
-            if op == ">>":
-                return Num(left.value >> right.value)
+            unsigned = left.unsigned if op in {"<<", ">>"} else left.unsigned or right.unsigned
+            a, b = left.value, right.value
+            if unsigned:
+                a, b = a & 65535, b & 65535
+            if op in {"/", "%"} and b:
+                q = abs(a) // abs(b)
+                if (a < 0) != (b < 0):
+                    q = -q
+                value = q if op == "/" else a - q * b
+            elif op in {"+", "-", "*", "&", "|", "^", "<<", ">>"}:
+                if op in {"<<", ">>"} and not 0 <= b < 16:
+                    return Binary(op, left, right)
+                value = {"+": lambda: a+b, "-": lambda: a-b, "*": lambda: a*b,
+                         "&": lambda: a&b, "|": lambda: a|b, "^": lambda: a^b,
+                         "<<": lambda: a<<b, ">>": lambda: a>>b}[op]()
+            else:
+                return Binary(op, left, right)
+            return Num(value & 65535 if unsigned else value, unsigned)
         return Binary(op, left, right)
 
     def unary(self) -> Expr:
@@ -1020,7 +1031,12 @@ class Parser:
 
     def primary(self) -> Expr:
         if tok := self.match("number"):
-            return Num(int(tok.value, 0))
+            raw = tok.value.rstrip("uU")
+            value = int(raw, 0)
+            unsigned = raw != tok.value or (raw.lower().startswith("0x") and 32767 < value <= 65535)
+            if unsigned and value > 65535:
+                raise CompileError("unsigned long constants are not supported")
+            return Num(value, unsigned)
 
         if tok := self.match("ident"):
             if self.match("("):
@@ -1117,6 +1133,7 @@ class CodeGen:
         self.global_types = {g.name: g.ctype for g in program.globals}
         self.global_sizes = {g.name: g.size for g in program.globals}
         self.structs = program.structs
+        self.return_types = program.return_types
         self.defined_functions = {fn.name for fn in program.functions}
         if self.stack_frames and 'main' not in self.defined_functions:
             raise CompileError('stack frames require a single translation unit with main')
@@ -1183,7 +1200,7 @@ class CodeGen:
             parts = re.split(r"[\s,]+", line.strip())
             if not parts or parts[0] not in {"LAC", "LACL", "LALK", "SACL", "SACH",
                                                "ADD", "SUB", "AND", "OR", "XOR",
-                                               "MPY", "LT", "LAR", "SAR"}:
+                                               "MPY", "LT", "LAR", "SAR", "ZALS", "SUBS", "ADDS"}:
                 return [line]
             op = parts[0]
             index = 2 if op in {"LAR", "SAR"} else 1
@@ -1301,6 +1318,8 @@ class CodeGen:
             self.data_symbols.add(self.locals[param.name])
         self.emit(f".global {fn.name}")
         self.emit(f"{fn.name}:")
+        if not self.stack_frames:
+            self.emit("    SSXM")
         if self.stack_frames:
             self.emit("; __abi_enter")
             self.data_symbols.update(f"__abi_stack_{i}" for i in range(256))
@@ -1596,7 +1615,61 @@ class CodeGen:
             else:
                 self.emit(f"    {line}")
 
+    def expression_type(self, expr):
+        if isinstance(expr, Num):
+            return CType("uint16_t" if expr.unsigned else "int")
+        if isinstance(expr, Var):
+            ctype = self.local_types.get(expr.name) or self.global_types.get(expr.name) or CType()
+            return dataclasses.replace(ctype, pointer=ctype.pointer + 1) if self.is_array(expr.name) else ctype
+        if isinstance(expr, Index):
+            ctype = self.expression_type(Var(expr.name))
+            return dataclasses.replace(ctype, pointer=max(0, ctype.pointer - 1))
+        if isinstance(expr, Deref):
+            ctype = self.expression_type(expr.expr)
+            return dataclasses.replace(ctype, pointer=max(0, ctype.pointer - 1))
+        if isinstance(expr, AddressOf):
+            ctype = self.expression_type(expr.expr)
+            return dataclasses.replace(ctype, pointer=ctype.pointer + 1)
+        if isinstance(expr, CastExpr):
+            return expr.ctype
+        if isinstance(expr, Call):
+            return self.return_types.get(expr.name, CType())
+        if isinstance(expr, Field):
+            ctype = self.expression_type(expr.base)
+            struct = self.structs.get(ctype.base.removeprefix("struct "))
+            if struct:
+                for field in struct.fields:
+                    if field.name == expr.name:
+                        return field.ctype
+        if isinstance(expr, Unary):
+            return CType() if expr.op == "!" else self.expression_type(expr.expr)
+        if isinstance(expr, Binary):
+            if expr.op in {"==", "!=", "<", "<=", ">", ">=", "&&", "||"}:
+                return CType()
+            left, right = self.expression_type(expr.left), self.expression_type(expr.right)
+            if expr.op in {"<<", ">>"}:
+                return left
+            if left.pointer or right.pointer:
+                return left if left.pointer else right
+            if left.base == "uint16_t" or right.base == "uint16_t":
+                return CType("uint16_t")
+        return CType()
+
+    def is_unsigned(self, expr):
+        ctype = self.expression_type(expr)
+        return not ctype.pointer and ctype.base == "uint16_t"
+
     def expr(self, expr: Expr, func: str) -> None:
+        self.emit_expr(expr, func)
+        if self.is_unsigned(expr):
+            self.emit("    ANDK 65535")
+        elif isinstance(expr, CastExpr) and not expr.ctype.pointer and not expr.ctype.is_struct():
+            slot = self.temp()
+            self.emit(f"    SACL {slot}")
+            self.emit("    SSXM")
+            self.emit(f"    LAC {slot}")
+
+    def emit_expr(self, expr: Expr, func: str) -> None:
         if isinstance(expr, Num):
             value = self.word(expr.value)
             if 0 <= value <= 255:
@@ -2027,6 +2100,7 @@ class CodeGen:
         self.emit(f"    LACL {value}")
 
     def binary(self, expr: Binary, func: str) -> None:
+        unsigned = self.is_unsigned(expr.left) or self.is_unsigned(expr.right)
         left = self.temp()
         right = self.temp()
         self.expr(expr.left, func)
@@ -2041,8 +2115,9 @@ class CodeGen:
             self.emit(f"    MPY {right}")
             self.emit("    PAC")
         elif expr.op in {"/", "%"}:
-            if self.stack_frames:
-                raise CompileError("division runtime is not yet supported with stack frames")
+            if unsigned or self.stack_frames:
+                self.word_division(expr.op, left, right, unsigned)
+                return
             self.emit(f"    LACL {left}")
             self.emit(f"    SACL __c25_dividend")
             self.emit(f"    LACL {right}")
@@ -2054,15 +2129,117 @@ class CodeGen:
             self.emit(f"    LACL {left}")
             self.emit({"&": "    AND ", "|": "    OR ", "^": "    XOR "}[expr.op] + right)
         elif expr.op in {"<<", ">>"}:
-            self.shift_binary(expr.op, left, right)
+            if self.is_unsigned(expr.left) or self.stack_frames:
+                self.word_shift(expr.op, left, right, self.is_unsigned(expr.left))
+            else:
+                self.shift_binary(expr.op, left, right)
         elif expr.op in {"&&", "||"}:
             self.logical(expr.op, left, right)
         elif expr.op in {"==", "!=", "<", "<=", ">", ">="}:
-            self.compare(expr.op, left, right)
+            self.compare(expr.op, left, right, unsigned)
         else:
             raise CompileError(f"unsupported operator {expr.op}")
 
-    def compare(self, op: str, left: str, right: str) -> None:
+    def word_shift(self, op, left, right, unsigned):
+        count = self.temp()
+        value = self.temp()
+        loop, done = self.label("word_shift"), self.label("word_shift_done")
+        self.emit(f"    ZALS {right}")
+        self.emit("    ANDK 15")
+        self.emit(f"    SACL {count}")
+        self.emit(f"    LACL {left}")
+        self.emit(f"    SACL {value}")
+        self.emit(f"{loop}:")
+        self.emit(f"    LACL {count}")
+        self.emit(f"    BZ {done}")
+        self.emit("    SUBK 1")
+        self.emit(f"    SACL {count}")
+        self.emit(f"    {'ZALS' if unsigned else 'LAC'} {value}")
+        self.emit("    SFL" if op == "<<" else "    SFR")
+        self.emit(f"    SACL {value}")
+        self.emit(f"    B {loop}")
+        self.emit(f"{done}:")
+        self.emit(f"    {'ZALS' if unsigned else 'LAC'} {value}")
+
+    def word_division(self, op, left, right, unsigned):
+        # Fixed 16-step restoring division; the 32-bit ACC holds the trial remainder.
+        numerator, divisor, quotient, remainder, count = [self.temp() for _ in range(5)]
+        neg_left, neg_right = self.temp(), self.temp()
+        for source, target, sign in ((left, numerator, neg_left), (right, divisor, neg_right)):
+            self.emit("    LACK 0")
+            self.emit(f"    SACL {sign}")
+            self.emit(f"    {'ZALS' if unsigned else 'LAC'} {source}")
+            if not unsigned:
+                positive = self.label("div_positive")
+                self.emit(f"    BGEZ {positive}")
+                self.emit("    NEG")
+                self.emit(f"    SACL {target}")
+                self.emit("    LACK 1")
+                self.emit(f"    SACL {sign}")
+                self.emit(f"    ZALS {target}")
+                self.emit(f"{positive}:")
+            self.emit(f"    SACL {target}")
+        loop, bit_zero, trial, reject, advance, done, nonzero = [self.label("div") for _ in range(7)]
+        self.emit(f"    ZALS {divisor}")
+        self.emit(f"    BNZ {nonzero}")
+        trap = self.label("div_zero")
+        self.emit(f"{trap}:")
+        self.emit("    DINT")
+        self.emit(f"    B {trap}")
+        self.emit(f"{nonzero}:")
+        self.emit("    LACK 0")
+        self.emit(f"    SACL {quotient}")
+        self.emit(f"    SACL {remainder}")
+        self.emit("    LACK 16")
+        self.emit(f"    SACL {count}")
+        self.emit(f"{loop}:")
+        self.emit(f"    ZALS {quotient}")
+        self.emit("    SFL")
+        self.emit(f"    SACL {quotient}")
+        self.emit(f"    ZALS {numerator}")
+        self.emit("    ANDK 32768")
+        self.emit(f"    BZ {bit_zero}")
+        self.emit(f"    ZALS {remainder}")
+        self.emit("    SFL")
+        self.emit("    ADDK 1")
+        self.emit(f"    B {trial}")
+        self.emit(f"{bit_zero}:")
+        self.emit(f"    ZALS {remainder}")
+        self.emit("    SFL")
+        self.emit(f"{trial}:")
+        self.emit(f"    SUBS {divisor}")
+        self.emit(f"    BLZ {reject}")
+        self.emit(f"    SACL {remainder}")
+        self.emit(f"    ZALS {quotient}")
+        self.emit("    ADDK 1")
+        self.emit(f"    SACL {quotient}")
+        self.emit(f"    B {advance}")
+        self.emit(f"{reject}:")
+        self.emit(f"    ADDS {divisor}")
+        self.emit(f"    SACL {remainder}")
+        self.emit(f"{advance}:")
+        self.emit(f"    ZALS {numerator}")
+        self.emit("    SFL")
+        self.emit(f"    SACL {numerator}")
+        self.emit(f"    LAC {count}")
+        self.emit("    SUBK 1")
+        self.emit(f"    SACL {count}")
+        self.emit(f"    BNZ {loop}")
+        target = quotient if op == "/" else remainder
+        if not unsigned:
+            self.emit(f"    LAC {neg_left}")
+            if op == "/":
+                self.emit(f"    XOR {neg_right}")
+            positive = self.label("div_result_positive")
+            self.emit(f"    BZ {positive}")
+            self.emit(f"    ZALS {target}")
+            self.emit("    NEG")
+            self.emit(f"    B {done}")
+            self.emit(f"{positive}:")
+        self.emit(f"    {'ZALS' if unsigned else 'LAC'} {target}")
+        self.emit(f"{done}:")
+
+    def compare(self, op: str, left: str, right: str, unsigned: bool = False) -> None:
         true = self.label("cmp_true")
         done = self.label("cmp_done")
         branch = {
@@ -2073,8 +2250,8 @@ class CodeGen:
             ">": "BGZ",
             ">=": "BGEZ",
         }[op]
-        self.emit(f"    LACL {left}")
-        self.emit(f"    SUB {right}")
+        self.emit(f"    {'ZALS' if unsigned else 'LACL'} {left}")
+        self.emit(f"    {'SUBS' if unsigned else 'SUB'} {right}")
         self.emit(f"    {branch} {true}")
         self.emit("    LACK 0")
         self.emit(f"    B {done}")
