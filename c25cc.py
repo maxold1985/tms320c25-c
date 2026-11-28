@@ -1118,10 +1118,8 @@ class CodeGen:
             frame = self.frames[caller]
             for slot in frame:
                 result.extend([f"    LACL {slot}", "    MAR *,AR1", "    SACL *+"])
-            for param, slot in zip(params, args):
-                target = f"{callee}_{param}"
-                self.data_symbols.add(target)
-                result.extend([f"    LACL {slot}", f"    SACL {target}"])
+            for slot in args:
+                result.extend([f"    LACL {slot}", "    MAR *,AR1", "    SACL *+"])
             self.data_symbols.add("__abi_result")
             result.extend([f"    CALL {callee}", "    SACL __abi_result"])
             for slot in reversed(frame):
@@ -1146,12 +1144,23 @@ class CodeGen:
         self.emit(f".global {fn.name}")
         self.emit(f"{fn.name}:")
         if fn.name == "main":
-            self.emit("    LRLK AR1, __abi_stack_0")
+            self.emit("    LALK __abi_stack_0")
+            self.data_symbols.add("__abi_sp_init")
+            self.emit("    SACL __abi_sp_init")
+            self.emit("    LAR AR1, __abi_sp_init")
             self.data_symbols.update(f"__abi_stack_{i}" for i in range(256))
         if fn.params:
-            self.emit("    ; parameters are memory ABI symbols, loaded by caller/stub")
+            if "main" in self.defined_functions and fn.name != "main":
+                self.emit("    ; internal ABI: arguments pushed left to right")
+                for param in reversed(fn.params):
+                    self.emit("    MAR *,AR1")
+                    self.emit("    MAR *-")
+                    self.emit("    LAC *")
+                    self.emit(f"    SACL {self.locals[param.name]}")
+            else:
+                self.emit("    ; external memory ABI: parameters loaded by caller/stub")
         self.statement(fn.body, fn)
-        self.frames[fn.name] = sorted((self.data_symbols - before) - {s for s in self.data_symbols if s.startswith("__abi_")} - {f"{name}_{p}" for name, params in self.function_params.items() if name != fn.name for p in params})
+        self.frames[fn.name] = sorted(((self.data_symbols - before) | set(self.locals.values())) - {s for s in self.data_symbols if s.startswith("__abi_")} - {f"{name}_{p}" for name, params in self.function_params.items() if name != fn.name for p in params})
         if not fn.body.statements or not isinstance(fn.body.statements[-1], Return):
             self.emit("    RET")
         self.emit("")
@@ -1461,7 +1470,7 @@ class CodeGen:
                 slot = self.temp()
                 self.emit(f"    SACL {slot}")
                 args.append(slot)
-            if expr.name in self.defined_functions and "main" in self.defined_functions:
+            if expr.name in self.defined_functions and "main" in self.defined_functions and expr.name != "main":
                 marker = len(self.frame_calls)
                 self.frame_calls.append((self.func_name(func), expr.name, params, args))
                 self.emit(f"; __abi_call_{marker}")
