@@ -358,6 +358,36 @@ class ABIExecutionTests(unittest.TestCase):
         """)
         self.assertEqual(result, 42)
 
+    def test_unsigned_long_division_and_remainder(self):
+        for a, b in [(4294967295, 1), (4294967295, 65537),
+                     (4294967295, 4294967294), (2147483648, 3),
+                     (123, 456789), (0, 1)]:
+            with self.subTest(a=a, b=b):
+                result, _ = execute(f"""
+                    int main() {{
+                        unsigned long a = {a}UL;
+                        unsigned long b = {b}UL;
+                        if (a / b != {a // b}UL) return 1;
+                        if (a % b != {a % b}UL) return 2;
+                        return 42;
+                    }}
+                """)
+                self.assertEqual(result, 42)
+
+    def test_signed_long_division_and_remainder(self):
+        result, _ = execute("""
+            int main() {
+                long a = -100003L;
+                long b = 100L;
+                if (a / b != -1000L) return 1;
+                if (a % b != -3L) return 2;
+                if (a / -b != 1000L) return 3;
+                if (a % -b != -3L) return 4;
+                return 42;
+            }
+        """)
+        self.assertEqual(result, 42)
+
     def test_opcode_reference(self):
         asm = """.text
 main:
