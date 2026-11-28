@@ -579,3 +579,36 @@ Supported additional syntax:
 The compiler still owns the actual software stack allocation within .data.
 This is not GNU ld-compatible in full; heap/stack placement, NOLOAD,
 independent .bss and .rodata, KEEP, AT and INCLUDE remain unsupported.
+
+## Cooperative C67 cube (master + slave)
+
+```sh
+python c25system21.py examples/system21_cube_master.c --role master --with-sdk --stack-words 512 -o build/master
+python c25system21.py examples/system21_cube_slave.c --role slave --with-sdk --stack-words 256 -o build/slave
+```
+
+Both images use the default role-specific linker scripts. Load the slave
+and master images while the machine is paused, with the C67s out of reset,
+B0 mapped as data and the IDC/render FIFOs clean, before starting execution.
+For the current MAME driver use dspslave0 (the other three slaves are
+disabled by the driver). The original 68000 firmware must not overwrite
+these regions or reset the DSPs. This is a one-shot isolated demo, not
+a replacement for the 68000 board firmware.
+
+The master rotates and translates eight vertices using the SDK's Q2.14
+matrix and sends a 55-word payload through direct IDC from 0xf000:
+magic 0xc067, 24 signed camera-space coordinate words, and 30 face words
+(six records [color,i0,i1,i2,i3]). The IDC transport prefixes the payload
+count; the 0xffff shared-RAM terminator is not transmitted.
+The slave polls each word, validates the packet, projects vertices using
+a bounded 16-bit perspective calculation (focal length 128), and submits
+six direct-draw records [13,color,12 projected coordinate words]. It
+halts through the standard startup routine when main returns.
+Master smoke_result=55 indicates transmission; slave smoke_result=6
+indicates all six submissions. These counts do not guarantee screen
+visibility: palette setup, video enable and frame presentation remain
+external, and MAME culls back faces. There is no continuous animation
+or synchronization/acknowledgment with the original firmware.
+The regression test passes the actual interpreted master output packet
+to the interpreted slave, checks every output word, and builds both
+images within the role-specific memory limits. It is not a real MAME run.
