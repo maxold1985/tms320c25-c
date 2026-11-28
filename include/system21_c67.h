@@ -26,4 +26,11 @@ unsigned c25_io_write(int port, unsigned value);
 
 unsigned long s21_point_read(unsigned long index);
 int s21_draw_quad(unsigned color, int *xyz);
+/* Caller reserves count+2 words at shared_addr; no concurrent producer.
+   Payload <=64 words, direct IDC mode only. */
+int s21_send_packet(unsigned shared_addr, const unsigned *payload, unsigned count);
+long s21_point_read_signed(unsigned long index);
+int s21_render_mesh(const int *vertices, unsigned vertex_count,
+                    const unsigned *faces, unsigned face_count,
+                    const int *matrix, const int *translation, int focal, int near_z);
 #endif
