@@ -143,7 +143,7 @@ resolves program labels, allocates data symbols from `--data-base`, and injects
 ## Current ANSI C Gaps
 
 The toolchain now has the requested layers, but it is not a certified complete
-ANSI C compiler. Missing areas include full C integer promotions, `long`/`float`, unions/enums,
+ANSI C compiler. Missing areas include full C integer promotions, `float`, unions/enums,
 string literals, function-like macros, a production-ready stack ABI, full C pointer semantics, relocatable object records, and most of the
 hosted ANSI C library.
 
@@ -170,3 +170,19 @@ Only internal calls in a single translation unit are supported in this mode.
 External calls, inline assembly and intrinsics are not yet supported. Signed and unsigned word division are generated inline. Interrupt reentrancy is not supported. The instruction-level test
 interpreter covers only the ABI subset and is not a replacement for MAME or
 hardware validation. Default compilation retains the legacy ABI.
+
+## 32-bit integer support
+
+`long`, `signed long` and `unsigned long` scalar objects occupy two 16-bit
+words (low and high). `sizeof(long)` is 2; L and UL literal suffixes are
+accepted. Arithmetic (+, -, *, /, %), comparisons, bitwise operators and
+shifts use the native 32-bit accumulator and word operations. Multiplication
+uses MPYU and two MPY cross-products; division uses a 32-step restoring
+algorithm, including a divide-by-zero halt. Mixed-width scalar arguments
+and 32-bit return values require `--stack-frames`. This is a private ABI.
+
+32-bit arrays, struct fields, dereferencing pointers to long, and taking
+addresses of long objects are not supported yet. Global initializers remain
+restricted to simple constants; integer promotions and constant folding
+are not fully ANSI C compatible. Signed overflow is not defined by C.
+The instruction-level test harness is not hardware or MAME validation.
