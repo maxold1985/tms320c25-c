@@ -170,6 +170,23 @@ class ABIExecutionTests(unittest.TestCase):
         """)
         self.assertEqual(result, "overflow")
 
+    def test_signed_word_types_and_character_constants(self):
+        result, _ = execute(r"""
+            signed short twice(signed char x) { return x * 2; }
+            int main() {
+                char c = 'A';
+                short int n = '\x02';
+                signed z = '\n';
+                return twice(c) + n + z + sizeof(char) + sizeof(short);
+            }
+        """)
+        self.assertEqual(result, 144)
+
+    def test_void_pointer_parameter_parses(self):
+        asm = compile_source("int f(void *p) { return 1; } int main() { return f(0); }",
+                             stack_frames=True)
+        C25Assembler(asm).assemble()
+
     def test_opcode_reference(self):
         asm = """.text
 main:
