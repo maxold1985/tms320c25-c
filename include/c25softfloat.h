@@ -16,4 +16,7 @@ sf32_t sf32_div(sf32_t a, sf32_t b);
 sf32_t sf32_from_i32(long x);
 long sf32_to_i32(sf32_t x);
 int sf32_compare(sf32_t a, sf32_t b);
+sf32_t sf32_from_u32(unsigned long x);
+unsigned long sf32_to_u32(sf32_t x);
+int sf32_test(sf32_t a, sf32_t b, int op);
 #endif
