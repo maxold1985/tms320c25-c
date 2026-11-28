@@ -612,3 +612,34 @@ or synchronization/acknowledgment with the original firmware.
 The regression test passes the actual interpreted master output packet
 to the interpreted slave, checks every output word, and builds both
 images within the role-specific memory limits. It is not a real MAME run.
+
+## M68000 master/slave GNU linker scripts (RAM injection)
+
+The C67 MAME driver has two separate 68000 private RAM windows at the same
+byte address: master 0x100000..0x10ffff (64 KiB), slave
+0x100000..0x13ffff (256 KiB). Use the native GNU m68k ELF toolchain, not
+the C25 compiler. These are RAM-loaded applications, not boot ROMs.
+
+```sh
+m68k-elf-gcc -m68000 -Os -ffreestanding -fno-pic -fno-pie -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables -nostdlib -static -no-pie -Wl,--build-id=none -T linker/m68k_master.ld libc/m68k_crt0.S examples/system21_m68k_master.c -o master.elf
+m68k-elf-objcopy -O binary master.elf m68k/master.bin
+m68k-elf-gcc -m68000 -Os -ffreestanding -fno-pic -fno-pie -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables -nostdlib -static -no-pie -Wl,--build-id=none -T linker/m68k_slave.ld libc/m68k_crt0.S examples/system21_m68k_slave.c -o slave.elf
+m68k-elf-objcopy -O binary slave.elf m68k/slave.bin
+```
+
+Create the m68k output directory first. GNU m68k-linux-gnu-gcc/objcopy
+can also build these freestanding smoke examples. More complex C code may
+need 68000-compatible libgcc routines; do not link a hosted Linux libc.
+The startup routine sets supervisor interrupt mask, initializes SP,
+clears the NOLOAD BSS, calls main, then loops. The linker keeps entry
+at 0x100000, reserves 4 KiB/8 KiB of stack respectively and checks image
+and BSS bounds. The heap symbols describe available space only; there is
+no allocator or interrupt vector table. ELF symbols can be inspected with
+m68k-elf-nm -n master.elf or slave.elf.
+
+Load raw binaries at 0x100000 in each CPU's own program space using the
+Lua loader. Enter supervisor mode (SR=0x2700) and set PC=0x100000. The
+startup sets SP itself. Addresses are bytes; DSP linker addresses remain
+words. This replaces running firmware in a controlled MAME session,
+and does not initialize the whole board, palettize graphics, or boot from
+reset. The original 68000/DSP firmware may conflict with injected code.
