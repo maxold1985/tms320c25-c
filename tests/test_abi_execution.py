@@ -245,6 +245,19 @@ class ABIExecutionTests(unittest.TestCase):
         """)
         self.assertEqual(result, 42)
 
+    def test_short_circuit_skips_side_effects(self):
+        result, _ = execute("""
+            int calls = 0;
+            int bump() { calls += 1; return 1; }
+            int main() {
+                if (0 && bump()) return 1;
+                if (1 || bump()) { calls += 2; }
+                if (1 && bump()) { calls += 4; }
+                return calls;
+            }
+        """)
+        self.assertEqual(result, 7)
+
     def test_opcode_reference(self):
         asm = """.text
 main:
