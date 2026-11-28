@@ -1403,6 +1403,7 @@ class CodeGen:
         if self.optimize:
             from c25alloc import TEMP, allocate, allocation_report
             from c25ssa import propagate
+            from c25opt import optimize_temporaries
             current = None
             for line in self.lines:
                 if line.startswith('.global '):
@@ -1425,14 +1426,18 @@ class CodeGen:
                 original = bodies[name]
                 bodies[name], ssa = propagate(original, candidates, self.frame_calls)
                 self.ssa_report[name] = ssa
+                bodies[name], active, opt_stats = optimize_temporaries(bodies[name], candidates, self.frame_calls)
+                unused = candidates - active
+                candidates = active
                 assigned, spills, pinned = allocate(bodies[name], candidates, self.frame_calls)
-                fixed = [slot for slot in slots if slot not in assigned and slot not in spills]
+                fixed = [slot for slot in slots if slot not in assigned and slot not in spills and slot not in unused]
                 layout = {slot: i for i, slot in enumerate(fixed)}
                 layout.update({slot: len(fixed) + color for slot, color in spills.items()})
                 size = len(fixed) + max(spills.values(), default=-1) + 1
                 registers[name] = assigned
                 self.allocation_report[name] = {"original_frame_words": len(slots), "allocated_frame_words": size,
-                                                **allocation_report(bodies[name], candidates, self.frame_calls, assigned, spills, pinned)}
+                                                **allocation_report(bodies[name], candidates, self.frame_calls, assigned, spills, pinned),
+                                                **opt_stats}
                 if assigned:
                     self.data_symbols.add("__abi_reg_word")
             else:
@@ -2544,6 +2549,19 @@ class CodeGen:
         self.emit(f"{done}:")
         self.emit(f"    LACL {value}")
 
+    def pure_word_expression(self, expr):
+        # Local CSE is restricted to direct, nonvolatile word expressions.
+        t = self.expression_type(expr)
+        if t.pointer or t.is_volatile or t.base not in {"int", "int16_t", "uint16_t", "char", "short"}:
+            return False
+        if isinstance(expr, Num):
+            return True
+        if isinstance(expr, Var):
+            return expr.name in self.local_types or expr.name in self.global_types
+        if isinstance(expr, Binary) and expr.op in {"+", "-", "*", "&", "|", "^"}:
+            return self.pure_word_expression(expr.left) and self.pure_word_expression(expr.right)
+        return False
+
     def binary(self, expr: Binary, func: str) -> None:
         if expr.op in {"&&", "||"}:
             selected, done = self.label("logic_short"), self.label("logic_done")
@@ -2577,11 +2595,14 @@ class CodeGen:
             return
         unsigned = self.is_unsigned(expr.left) or self.is_unsigned(expr.right)
         left = self.temp()
-        right = self.temp()
         self.expr(expr.left, func)
         self.emit(f"    SACL {left}")
-        self.expr(expr.right, func)
-        self.emit(f"    SACL {right}")
+        if self.optimize and self.stack_frames and expr.left == expr.right and self.pure_word_expression(expr.left):
+            right = left
+        else:
+            right = self.temp()
+            self.expr(expr.right, func)
+            self.emit(f"    SACL {right}")
         if expr.op in {"+", "-"}:
             self.emit(f"    LACL {left}")
             self.emit(("    ADD " if expr.op == "+" else "    SUB ") + right)
