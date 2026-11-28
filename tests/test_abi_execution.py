@@ -1,0 +1,193 @@
+"""Focused wordcode interpreter for ABI tests, not a full C25 emulator."""
+import unittest
+
+from c25cc import C25Assembler, compile_source
+
+
+def signed(value, bits):
+    value &= (1 << bits) - 1
+    return value - (1 << bits) if value & (1 << (bits - 1)) else value
+
+
+def execute(source, limit=100000):
+    assembler = C25Assembler(compile_source(source, stack_frames=True),
+                             data_base=0x1000)
+    words, _ = assembler.assemble()
+    memory = {assembler.data_labels[k]: v for k, v in assembler.data_words.items()}
+    ar = [0] * 8
+    arp = dp = acc = t = product = 0
+    sxm = False
+    pc = assembler.labels["main"]
+    hardware_stack = []
+    peak = 0
+    overflow = assembler.labels["__abi_stack_overflow"]
+
+    def modify(low):
+        nonlocal arp
+        mode = low & 0x70
+        if mode == 0x10:
+            ar[arp] = (ar[arp] - 1) & 0xFFFF
+        elif mode == 0x20:
+            ar[arp] = (ar[arp] + 1) & 0xFFFF
+        elif mode:
+            raise AssertionError(f"unsupported indirect mode {mode:x}")
+        if low & 8:
+            arp = low & 7
+
+    def operand(low):
+        if low & 0x80:
+            addr = ar[arp]
+            modify(low)
+            return addr
+        return dp * 128 + (low & 0x7F)
+
+    def read(addr):
+        return memory.get(addr, 0)
+
+    def extension(value):
+        return signed(value, 16) if sxm else value
+
+    for _ in range(limit):
+        if pc == overflow:
+            return ("overflow", peak)
+        word = words[pc]
+        pc += 1
+        hi, lo = word >> 8, word & 255
+        if hi in (0xC8, 0xC9):
+            dp = word & 511
+        elif hi == 0xCA:
+            acc = lo
+        elif hi == 0xCC:
+            acc += lo
+        elif hi == 0xCD:
+            acc -= lo
+        elif hi in (0x7E, 0x7F):
+            ar[arp] = (ar[arp] + (lo if hi == 0x7E else -lo)) & 65535
+        elif hi == 0x55:
+            if lo & 128:
+                modify(lo)
+        elif hi in range(0x30, 0x38):
+            ar[hi & 7] = read(operand(lo))
+        elif hi in range(0x70, 0x78):
+            memory[operand(lo)] = ar[hi & 7]
+        elif hi in range(0x60, 0x68):
+            memory[operand(lo)] = (acc << (hi & 7)) & 65535
+        elif hi in range(0x20, 0x30):
+            acc = extension(read(operand(lo))) << (hi & 15)
+        elif hi in range(0x00, 0x10):
+            acc += extension(read(operand(lo))) << (hi & 15)
+        elif hi in range(0x10, 0x20):
+            acc -= extension(read(operand(lo))) << (hi & 15)
+        elif hi == 0x41:
+            acc = read(operand(lo))
+        elif hi == 0x45:
+            acc -= read(operand(lo))
+        elif hi == 0x3C:
+            t = signed(read(operand(lo)), 16)
+        elif hi == 0x38:
+            product = t * signed(read(operand(lo)), 16)
+        elif word == 0xCE14:
+            acc = product
+        elif word == 0xCE07:
+            sxm = True
+        elif word == 0xCE02:
+            pass
+        elif word == 0xCE1D:
+            acc = hardware_stack.pop()
+        elif word == 0xCE1C:
+            hardware_stack.append(acc & 65535)
+            peak = max(peak, len(hardware_stack))
+        elif word == 0xCE26:
+            if not hardware_stack:
+                return (signed(acc, 16), peak)
+            pc = hardware_stack.pop()
+        elif hi in range(0xD0, 0xE0) and lo in (1, 2, 3):
+            value = extension(words[pc]) << (hi & 15)
+            pc += 1
+            if lo == 1:
+                acc = value
+            elif lo == 2:
+                acc += value
+            else:
+                acc -= value
+        elif hi == 0xFE:
+            target = words[pc]
+            hardware_stack.append(pc + 1)
+            peak = max(peak, len(hardware_stack))
+            if len(hardware_stack) > 8:
+                raise AssertionError("hardware return stack overflow")
+            pc = target
+            modify(lo)
+        elif hi in (0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xFF):
+            target = words[pc]
+            pc += 1
+            condition = {0xF1: acc > 0, 0xF2: acc <= 0, 0xF3: acc < 0,
+                         0xF4: acc >= 0, 0xF5: acc != 0, 0xF6: acc == 0,
+                         0xFF: True}[hi]
+            if condition:
+                pc = target
+            modify(lo)
+        else:
+            raise AssertionError(f"unsupported word {word:04x} at {pc-1:04x}")
+        acc = signed(acc, 32)
+    raise AssertionError("instruction limit exceeded")
+
+
+class ABIExecutionTests(unittest.TestCase):
+    def test_deep_recursion(self):
+        result, peak = execute("""
+            int down(int n) {
+                if (n == 0) return 0;
+                return down(n - 1) + 1;
+            }
+            int main() { return down(12); }
+        """)
+        self.assertEqual(result, 12)
+        self.assertLessEqual(peak, 1)
+
+    def test_nested_arguments_and_multiply(self):
+        result, _ = execute("""
+            int twice(int x) { return x * 2; }
+            int add(int a, int b) { return a + b; }
+            int main() { return add(twice(4), twice(5)); }
+        """)
+        self.assertEqual(result, 18)
+
+    def test_pointer_to_caller_local(self):
+        result, _ = execute("""
+            int set(int *p) { *p = 42; return 0; }
+            int main() { int x = 1; set(&x); return x; }
+        """)
+        self.assertEqual(result, 42)
+
+    def test_overflow(self):
+        result, _ = execute("""
+            int down(int n) {
+                if (n == 0) return 0;
+                return down(n - 1) + 1;
+            }
+            int main() { return down(500); }
+        """)
+        self.assertEqual(result, "overflow")
+
+    def test_opcode_reference(self):
+        asm = """.text
+main:
+    NOP
+    ZAC
+    LARK AR2, 7
+    ADRK 4
+    SBRK 3
+    RPTK 2
+    LDPK 511
+    CALL target
+target:
+    RET
+"""
+        words, _ = C25Assembler(asm).assemble()
+        self.assertEqual(words, [0x5500, 0xCA00, 0xC207, 0x7E04,
+                                 0x7F03, 0xCB02, 0xC9FF, 0xFE80, 9, 0xCE26])
+
+
+if __name__ == "__main__":
+    unittest.main()
