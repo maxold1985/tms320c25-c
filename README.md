@@ -505,3 +505,44 @@ No ROM injection, screen output, full master/slave execution or hardware
 timing has been validated. Reference implementation:
 https://github.com/mamedev/mame/blob/master/src/mame/namco/namcos21_dsp_c67.cpp
 https://github.com/mamedev/mame/blob/master/src/mame/namco/namcos21_3d.cpp
+
+## Linker scripts (.ld / .ld.linker)
+
+Use `-T file.ld` (also `--script` or `--linker-script`) with c25ld,
+c25tool or c25system21. The extension is unrestricted. Example:
+
+```ld
+ENTRY(_start)
+MEMORY {
+    PROGRAM (rx) : ORIGIN = 0x8000, LENGTH = 16K
+    DATA (rw) : ORIGIN = 0x9000, LENGTH = 0x7000
+}
+SECTIONS {
+    .text : { *(.text) *(.text.*) } > PROGRAM
+    .data : { *(.data) *(.rodata) *(.bss) *(COMMON) } > DATA
+}
+```
+
+```sh
+python c25system21.py examples/system21_c67_quad.c -T linker/c67_master.ld --stack-words 512 --with-sdk -o build/quad
+python c25system21.py examples/system21_c67_slave_echo.c --role slave -T linker/c67_slave.ld --with-sdk -o build/slave
+python c25ld.py main.obj -T layout.ld -o program.bin --data-image data.bin --map program.map
+```
+
+The syntax is a restricted GNU ld-style subset: MEMORY with ORIGIN and
+LENGTH, SECTIONS with .text/.data placement, optional explicit integer
+section bases, and optional ENTRY(symbol). All numeric addresses and sizes
+are in **16-bit words**, including K/M suffixes. Program and data use
+separate address spaces, so their numeric addresses may overlap. Attributes
+r/w/x are descriptive. Relocation uses the binary linker; region capacity,
+conflicting CLI bases and missing entry symbols are checked before output.
+ENTRY is recorded in the optional map; it does not insert reset vectors.
+The C67 profile additionally enforces its hardware memory ranges and
+requires _start as entry when explicitly specified.
+
+The object format still has only two sections. .bss/.rodata/COMMON selectors
+inside .data describe the already combined data image; they do not create
+independent sections or NOLOAD ranges. No arbitrary section names, ALIGN,
+symbol assignments, expressions, INCLUDE, or complete GNU/TI linker
+script compatibility are provided. Unsupported syntax is rejected.
+The example C67 regions are not guaranteed free of original firmware.
