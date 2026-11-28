@@ -542,7 +542,40 @@ requires _start as entry when explicitly specified.
 
 The object format still has only two sections. .bss/.rodata/COMMON selectors
 inside .data describe the already combined data image; they do not create
-independent sections or NOLOAD ranges. No arbitrary section names, ALIGN,
-symbol assignments, expressions, INCLUDE, or complete GNU/TI linker
-script compatibility are provided. Unsupported syntax is rejected.
+independent sections or NOLOAD ranges. No arbitrary section names, general symbol assignments, INCLUDE,
+NOLOAD, or complete GNU/TI linker script compatibility are provided. The
+restricted ALIGN, PROVIDE and ASSERT expressions are described below. Unsupported syntax is rejected.
 The example C67 regions are not guaranteed free of original firmware.
+
+### Default system21.ld and extended directives
+
+```sh
+python c25system21.py examples/system21_c67_quad.c --with-sdk --stack-words 512 -o build/quad
+# equivalent explicit script selection:
+python c25system21.py examples/system21_c67_quad.c -T system21.ld --with-sdk --stack-words 512 -o build/quad
+```
+
+With neither explicit bases nor -T, the master profile uses the repository's
+system21.ld and the slave uses linker/c67_slave.ld. The master layout aligns
+.text and .data to 128-word pages and reserves 0xf000..0xffff outside
+the linked data image for application-managed buffers. It is not a guarantee
+that the original firmware or the host CPU leaves those addresses free.
+
+Supported additional syntax:
+- `.text ALIGN(128) : { *(.text) } > PROGRAM` aligns the start of an output
+  section relative to the selected region's origin, not each input object.
+- `PROVIDE(__data_start = ADDR(.data));` defines an address if a global of
+  the same name and address space is absent. Symbols can be used in binary
+  relocations and are listed in the map.
+- `ASSERT(SIZEOF(.text) <= LENGTH(PROGRAM), "overflow");` fails linking before
+  output. Expressions accept integer arithmetic, comparisons, && and ||,
+  ORIGIN(region), LENGTH(region), ADDR(section), SIZEOF(section) and
+  ALIGN(value, power_of_two). Logical operands are both evaluated.
+- PROVIDE requires a typed program/data address derived from a placed
+  region, a section or an existing symbol. Definitions are resolved in
+  script order. Unplaced region origins are numeric constants. The
+  16-bit address limit also applies to PROVIDE results.
+
+The compiler still owns the actual software stack allocation within .data.
+This is not GNU ld-compatible in full; heap/stack placement, NOLOAD,
+independent .bss and .rodata, KEEP, AT and INCLUDE remain unsupported.
