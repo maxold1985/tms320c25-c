@@ -375,7 +375,7 @@ Slave program RAM is 0x8000–0x8fff (4096 words). There is no external slave
 data RAM; the profile uses internal B0/B1 at 0x0200–0x03ff (512 words).
 B0 must already be configured as data RAM before loading an image that
 uses it. Check CNF in the emulator; the profile does not configure memory
-or reset lines. The master SDK is rejected on slave builds. Include
+or reset lines. The --with-sdk option selects a role-specific SDK. Include
 system21_c67_slave.h for constant-port input, render output, status and
 role macros. Port protocols and slave scheduling remain experimental.
 The current c25mame.py smoke script targets the master only.
@@ -461,3 +461,47 @@ members, existing preheaders and exit edges. The allocation JSON reports
 removed stores, redundant loads and unused temporaries. General DCE, global
 value numbering, loop-invariant code motion, strength reduction and loop
 unrolling are not implemented. All optimizations remain opt-in.
+
+## C67 SDK: 3D and inter-DSP packets
+
+Master example:
+
+```sh
+python c25system21.py examples/system21_c67_quad.c --role master --program-base 0x8000 --data-base 0x9000 --stack-words 512 --with-sdk -o build/quad
+```
+
+The SDK uses signed integer XYZ coordinates, a row-major 3x3 Q2.14
+rotation matrix (coefficients limited to [-16384,16384]), and integer
+translation. s21_mat_identity(), s21_transform(), s21_project() and
+s21_project_quad() implement the transform/projection pipeline. Projection
+is center-relative with positive Y down; depth is positive signed 16-bit.
+s21_render_mesh() accepts packed vertex triples and indexed quad faces
+[color,i0,i1,i2,i3]. It rejects invalid indices and colors without bit 15,
+rejects quads crossing the near plane instead of clipping, and returns
+the number of submitted quads (or -1 for invalid input). Screen values
+saturate to signed 16-bit. MAME performs backface culling and adds the
+screen center. Palette setup and presentation are external.
+
+s21_send_packet() writes a direct IDC packet [count,payload...,0xffff]
+into caller-reserved master shared RAM and writes the 15-bit word offset
+to port 2. It accepts 1..64 payload words. The caller must coordinate
+ownership, available FIFO capacity and avoid collisions with firmware,
+the stack, host CPU and other packets; the SDK does not implement
+acknowledgment, queue management or reset synchronization.
+s21_point_read_signed() sign-extends 24-bit point ROM words.
+
+Slave example:
+
+```sh
+python c25system21.py examples/system21_c67_slave_echo.c --role slave --program-base 0x8000 --data-base 0x200 --with-sdk -o build/slave
+```
+
+s21_slave_try_read() polls the advertised word count and consumes one word
+if available. s21_slave_draw_quad() submits [13,color,12 coordinate words]
+to port 0, with a caller-owned clean FIFO. Both are role-specific.
+The echo example reads one raw word, not a complete framed message.
+B0 mapping and slave activation remain external prerequisites.
+No ROM injection, screen output, full master/slave execution or hardware
+timing has been validated. Reference implementation:
+https://github.com/mamedev/mame/blob/master/src/mame/namco/namcos21_dsp_c67.cpp
+https://github.com/mamedev/mame/blob/master/src/mame/namco/namcos21_3d.cpp
